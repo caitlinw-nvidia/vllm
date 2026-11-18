@@ -235,6 +235,7 @@ if TYPE_CHECKING:
     VLLM_MINIMAX_M3_DSPARK_SHARDED_CONTEXT_FC: bool = False
     VLLM_MINIMAX_M3_DSPARK_NORM_MXFP8: bool = False
     VLLM_MINIMAX_M3_MSA_MXFP8_OUTPUT: bool = False
+    VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS: bool = False
     VLLM_MINIMAX_M3_QKV_FUSED_EPILOGUE_MIN_TOKENS: str = ""
     VLLM_MINIMAX_M3_QKV_FUSED_EPILOGUE_SMALL_M: bool = False
     VLLM_MINIMAX_M3_INPUT_NORM_MXFP8: bool = False
@@ -1850,6 +1851,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernel. Needs MSA kernels with the optional MXFP8 output.
     "VLLM_MINIMAX_M3_MSA_MXFP8_OUTPUT": lambda: (
         os.getenv("VLLM_MINIMAX_M3_MSA_MXFP8_OUTPUT", "0") == "1"
+    ),
+    # MiniMax-M3 only: on a rank with 8 query heads per KV head (e.g. TP8) and
+    # an NVFP4 KV cache, the prefill pads its query to the 16 heads per KV head
+    # the Q8KV4 kernel serves, so that configuration is accepted.
+    "VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS": lambda: (
+        os.getenv("VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS", "0") == "1"
     ),
     # MiniMax-M3 only: the smallest batch whose qkv_proj runs the fused
     # QKV+indexer epilogue, a positive integer (1: every batch, decode
