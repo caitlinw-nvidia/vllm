@@ -314,6 +314,51 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     @classmethod
+    def extensible_kv_cache_unsupported_reason(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> str | None:
+        children = [
+            KVTransferConfig(**{"engine_id": kv_transfer_config.engine_id, **c})
+            for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+        ]
+        return next(
+            (
+                reason
+                for c in children
+                if (
+                    reason := KVConnectorFactory.get_connector_class(
+                        c
+                    ).extensible_kv_cache_unsupported_reason(c)
+                )
+                is not None
+            ),
+            None,
+        )
+
+    @classmethod
+    def get_num_gpu_blocks_to_keep(
+        cls, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+    ) -> int | None:
+        counts = [
+            (connector_cls, num_blocks)
+            for connector_cls, child_config in cls._get_connector_classes_and_configs(
+                vllm_config
+            )
+            if (
+                num_blocks := connector_cls.get_num_gpu_blocks_to_keep(
+                    child_config, kv_cache_config
+                )
+            )
+            is not None
+        ]
+        if len(counts) > 1:
+            raise ValueError(
+                "Only one KV connector may take part of the KV cache budget, not "
+                f"{[connector_cls.__name__ for connector_cls, _ in counts]}."
+            )
+        return counts[0][1] if counts else None
+
+    @classmethod
     def loads_drafter_request_window(
         cls, kv_transfer_config: "KVTransferConfig"
     ) -> bool:

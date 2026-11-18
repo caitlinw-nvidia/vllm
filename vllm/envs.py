@@ -1953,7 +1953,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_DFLASH_DRAFT_KV_TAIL", "0") == "1"
     ),
     # Mount the MooncakeStoreConnector's "hbm_pool" (kv_connector_extra_config)
-    # as a GPU-memory store segment. Needs a Mooncake build with
+    # as a GPU-memory store segment. "auto" gives a producer's KV budget beyond
+    # one max_model_len request to the store. Needs a Mooncake build with
     # mount_external_segment.
     "VLLM_MOONCAKE_STORE_HBM_POOL": lambda: (
         os.getenv("VLLM_MOONCAKE_STORE_HBM_POOL", "0") == "1"

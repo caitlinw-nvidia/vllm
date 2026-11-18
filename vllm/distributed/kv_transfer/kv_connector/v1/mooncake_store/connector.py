@@ -53,6 +53,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 from .data import MooncakeStoreConnectorMetadata
+from .hbm_pool import AUTO, auto_hbm_pool_blocks_to_keep, get_hbm_pool
 from .metrics import MooncakeStoreConnectorStats, MooncakeStorePromMetrics
 from .scheduler import MooncakeStoreScheduler
 from .worker import MooncakeStoreWorker
@@ -170,6 +171,27 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 "Sleep with NVLink Fabric is not supported yet."
             )
         return True
+
+    @classmethod
+    def extensible_kv_cache_unsupported_reason(
+        cls, kv_transfer_config: KVTransferConfig
+    ) -> str | None:
+        if get_hbm_pool(kv_transfer_config) is None:
+            return None
+        # The worker mounts the segment when the connector is created, before
+        # the KV cache is allocated from the profiled budget.
+        return "the Mooncake hbm_pool is sized from the profiled KV budget"
+
+    @classmethod
+    def get_num_gpu_blocks_to_keep(
+        cls, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
+    ) -> int | None:
+        assert vllm_config.kv_transfer_config is not None
+        pool = get_hbm_pool(vllm_config.kv_transfer_config)
+        if pool is None or pool.get("segment_size") != AUTO:
+            return None
+        # "auto": the segment takes the budget beyond one max_model_len request.
+        return auto_hbm_pool_blocks_to_keep(vllm_config, kv_cache_config)
 
     @classmethod
     def loads_drafter_request_window(cls, kv_transfer_config: KVTransferConfig) -> bool:

@@ -40,11 +40,6 @@ def _mount(worker, segment_size, kv_cache_config=None) -> None:
     )
 
 
-def test_auto_is_not_supported():
-    with pytest.raises(ValueError, match="'auto' is not supported"):
-        _mount(_worker(_FakeStore()), "auto")
-
-
 def test_store_without_mount_external_segment_is_rejected():
     with pytest.raises(RuntimeError, match="mount_external_segment"):
         _mount(_worker(object()), "1GB")

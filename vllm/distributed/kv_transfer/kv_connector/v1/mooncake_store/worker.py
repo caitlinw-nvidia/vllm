@@ -1835,10 +1835,9 @@ class MooncakeStoreWorker:
     ) -> None:
         """Lend GPU memory to the store pool as a segment of its own."""
         if segment_size == "auto":
-            raise ValueError(
-                "hbm_pool segment_size 'auto' is not supported; give a size in "
-                "bytes or a size string such as '111GB'."
-            )
+            # The engine core took this from the KV cache budget for the store
+            # (MooncakeStoreConnector.get_num_gpu_blocks_to_keep).
+            segment_size = kv_cache_config.kv_connector_device_bytes
         if not hasattr(self.store, "mount_external_segment"):
             raise RuntimeError(
                 "hbm_pool needs a Mooncake store with mount_external_segment."
