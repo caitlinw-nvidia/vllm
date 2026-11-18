@@ -4,6 +4,10 @@
 
 from __future__ import annotations
 
+import functools
+import importlib
+import inspect
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -401,12 +405,53 @@ def prepare_decode_metadata(
     )
 
 
+# The MSA (fmha_sm100) entry points and keywords of the optional MXFP8 output
+# (vllm-project/MSA#49): the Q8KV4 decode, the Q8KV4 prefill, and the warmup
+# that prebuilds the MXFP8 decode variant.
+_MSA = "vllm.third_party.fmha_sm100"
+_MSA_MXFP8_OUTPUT_KEYWORDS = (
+    (f"{_MSA}.api", "fmha_sm100", ("out_mxfp8",)),
+    (f"{_MSA}.prefill_q8kv4", "run_prefill", ("out_mxfp8", "out_mxfp8_first_row")),
+    (_MSA, "warmup", ("decode_output_mxfp8",)),
+)
+
+
+def _takes_keywords(fn: Callable[..., Any], names: tuple[str, ...]) -> bool:
+    """Whether `fn` names every keyword in `names` in its signature (a bare
+    `**kwargs` does not count: it says nothing about what the kernel does)."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return all(name in params for name in names)
+
+
+@functools.cache
+def msa_supports_mxfp8_output() -> bool:
+    """Whether the installed MSA kernels (`vllm.third_party.fmha_sm100`) can
+    write the attention output as MXFP8, the `output_mxfp8` of
+    `msa_cutlass_sparse_decode`.
+
+    That output comes with vllm-project/MSA#49; MSA revisions before it, such
+    as the one cmake/external_projects/fmha_sm100.cmake pins today, take none
+    of its keywords. False when the package is missing or predates it.
+    """
+    try:
+        for module, name, keywords in _MSA_MXFP8_OUTPUT_KEYWORDS:
+            fn = getattr(importlib.import_module(module), name)
+            if not _takes_keywords(fn, keywords):
+                return False
+    except Exception:  # noqa: BLE001 - no usable MSA package: no MXFP8 output
+        return False
+    return True
+
+
 @torch.no_grad()
 def msa_cutlass_sparse_decode(
     query_fp8: torch.Tensor,
     kv_cache: torch.Tensor,
     topk: torch.Tensor,
-    output: torch.Tensor,
+    output: torch.Tensor | None,
     metadata: MSACutlassDecodeMetadata,
     *,
     scale: float,
@@ -415,12 +460,23 @@ def msa_cutlass_sparse_decode(
     v_scale_float: float,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
+    output_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> None:
     """Run CUTLASS sparse decode with metadata prepared by the MSA builder.
 
     NVFP4 caches are uint8 head-slot pages (see `nvfp4_kv_cache_views`) and
-    take the device global scales `k_scale`/`v_scale`.
+    take the device global scales `k_scale`/`v_scale`. `output_mxfp8`
+    (`(data, scale)`, Q8KV4 plans only) receives the output as MXFP8, E4M3
+    data and 128x4-swizzled UE8M0 scales, instead of the BF16 `output`; it
+    needs MSA kernels with vllm-project/MSA#49 (`msa_supports_mxfp8_output`).
     """
+    if output_mxfp8 is not None and not msa_supports_mxfp8_output():
+        raise NotImplementedError(
+            "output_mxfp8 needs the MSA kernels' optional MXFP8 output "
+            "(vllm-project/MSA#49), which the installed fmha_sm100 lacks; bump "
+            "GIT_TAG in cmake/external_projects/fmha_sm100.cmake to an MSA "
+            "revision that has it."
+        )
     if kv_cache.dtype == torch.uint8:
         assert k_scale is not None and v_scale is not None
         key, value = nvfp4_kv_cache_slots(kv_cache)
@@ -432,6 +488,9 @@ def msa_cutlass_sparse_decode(
 
     from vllm.third_party.fmha_sm100.api import fmha_sm100
 
+    mxfp8_kwargs: dict[str, Any] = (
+        {} if output_mxfp8 is None else {"out_mxfp8": output_mxfp8}
+    )
     fmha_sm100(
         query_fp8,
         key,
@@ -447,4 +506,5 @@ def msa_cutlass_sparse_decode(
         k_scale=k_scale_arg,
         v_scale=v_scale_arg,
         o_scale=1.0,
+        **mxfp8_kwargs,
     )

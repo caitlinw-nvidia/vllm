@@ -30,6 +30,7 @@ from vllm.models.minimax_m3.nvidia import (
 from vllm.models.minimax_m3.nvidia.model import MiniMaxM3SparseAttention
 from vllm.models.minimax_m3.nvidia.msa_cutlass_sparse_decode import (
     NVFP4_BLOCK_SCALE_SHIFT,
+    MSACutlassDecodeMetadata,
     MSACutlassDecodePlanCache,
     msa_cutlass_sparse_decode,
     nvfp4_kv_cache_views,
@@ -911,6 +912,188 @@ def test_nvfp4_kv_cache_views_address_head_slots() -> None:
             [v[:, head].flatten(1) for v in (k_data, k_sf, v_data, v_sf)], dim=1
         )
         assert torch.equal(runs[:, head], expected)
+
+
+@pytest.mark.parametrize("mxfp8", [False, True], ids=["bf16-out", "mxfp8-out"])
+def test_msa_cutlass_decode_forwards_mxfp8_output(
+    monkeypatch: pytest.MonkeyPatch, mxfp8: bool
+) -> None:
+    """`output_mxfp8=(data, scale)` reaches fmha_sm100 as `out_mxfp8`, with
+    `out=None`. Unset, fmha_sm100 gets no `out_mxfp8` keyword at all, so MSA
+    kernels without the MXFP8 output are called exactly as before."""
+    from vllm.third_party.fmha_sm100 import api as fmha_api
+
+    from vllm.models.minimax_m3.nvidia import msa_cutlass_sparse_decode as decode
+
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        fmha_api, "fmha_sm100", lambda *args, **kwargs: calls.append(kwargs)
+    )
+    # As with MSA kernels that carry the MXFP8 output (vllm-project/MSA#49).
+    monkeypatch.setattr(decode, "msa_supports_mxfp8_output", lambda: True)
+    num_tokens, num_q_heads, num_kv_heads = 4, 16, 1
+    kv_cache = torch.zeros(
+        (1, 2 * num_kv_heads, BLOCK_SIZE, HEAD_DIM // 2 + HEAD_DIM // 16),
+        dtype=torch.uint8,
+    )
+    output = (
+        None
+        if mxfp8
+        else torch.empty(num_tokens, num_q_heads, HEAD_DIM, dtype=torch.bfloat16)
+    )
+    output_mxfp8 = (
+        (
+            torch.empty(num_tokens, num_q_heads * HEAD_DIM, dtype=torch.float8_e4m3fn),
+            # UE8M0 scales, rows padded to the 128-row swizzle tile
+            torch.empty(128 * num_q_heads * HEAD_DIM // 32, dtype=torch.uint8),
+        )
+        if mxfp8
+        else None
+    )
+    msa_cutlass_sparse_decode(
+        torch.empty(num_tokens, num_q_heads, HEAD_DIM, dtype=torch.float8_e4m3fn),
+        kv_cache,
+        torch.zeros(num_tokens, num_kv_heads, TOPK, dtype=torch.int32),
+        output,
+        MSACutlassDecodeMetadata(
+            plan=object(), page_table=torch.zeros(1, 1, dtype=torch.int32)
+        ),
+        scale=SM_SCALE,
+        q_scale_float=1.0,
+        k_scale_float=1.0,
+        v_scale_float=1.0,
+        k_scale=torch.ones(1),
+        v_scale=torch.ones(1),
+        output_mxfp8=output_mxfp8,
+    )
+    (kwargs,) = calls
+    assert kwargs["out"] is output
+    if mxfp8:
+        assert kwargs["out_mxfp8"] is output_mxfp8
+    else:
+        assert "out_mxfp8" not in kwargs
+
+
+_MSA49_DECODE = ("out_mxfp8",)
+_MSA49_PREFILL = ("out_mxfp8", "out_mxfp8_first_row")
+_MSA49_WARMUP = ("decode_output_mxfp8",)
+
+
+def _msa_entry(keywords: tuple[str, ...] | None):
+    """A stand-in MSA entry point taking `keywords` (None: only **kwargs)."""
+    import inspect
+
+    def entry(*args, **kwargs) -> None:
+        pass
+
+    if keywords is not None:
+        entry.__signature__ = inspect.Signature(  # type: ignore[attr-defined]
+            [inspect.Parameter("q", inspect.Parameter.POSITIONAL_OR_KEYWORD)]
+            + [
+                inspect.Parameter(name, inspect.Parameter.KEYWORD_ONLY, default=None)
+                for name in ("out", *keywords)
+            ]
+        )
+    return entry
+
+
+@pytest.mark.parametrize(
+    ("decode_kw", "prefill_kw", "warmup_kw", "expected"),
+    [
+        # vllm-project/MSA#49: every entry point takes the MXFP8 output.
+        (_MSA49_DECODE, _MSA49_PREFILL, _MSA49_WARMUP, True),
+        # MSA before #49 (the pinned revision): fixed keywords, no MXFP8.
+        ((), (), (), False),
+        # One entry point without it is enough to decline.
+        (_MSA49_DECODE, ("out_mxfp8",), _MSA49_WARMUP, False),
+        (_MSA49_DECODE, _MSA49_PREFILL, (), False),
+        # A bare **kwargs says nothing about the kernel.
+        (None, None, None, False),
+    ],
+)
+def test_msa_supports_mxfp8_output_reads_the_kernel_signatures(
+    monkeypatch: pytest.MonkeyPatch, decode_kw, prefill_kw, warmup_kw, expected
+) -> None:
+    """`msa_supports_mxfp8_output` is True only when the installed MSA
+    package's decode, prefill and warmup all name the MXFP8-output keywords
+    of vllm-project/MSA#49."""
+    import sys
+    import types
+
+    from vllm.models.minimax_m3.nvidia import msa_cutlass_sparse_decode as decode
+
+    for name, attr, keywords in (
+        ("fake_msa.api", "fmha_sm100", decode_kw),
+        ("fake_msa.prefill_q8kv4", "run_prefill", prefill_kw),
+        ("fake_msa", "warmup", warmup_kw),
+    ):
+        module = types.ModuleType(name)
+        setattr(module, attr, _msa_entry(keywords))
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(
+        decode,
+        "_MSA_MXFP8_OUTPUT_KEYWORDS",
+        tuple(
+            (module.replace(decode._MSA, "fake_msa"), name, keywords)
+            for module, name, keywords in decode._MSA_MXFP8_OUTPUT_KEYWORDS
+        ),
+    )
+    assert decode.msa_supports_mxfp8_output.__wrapped__() is expected
+
+
+def test_msa_supports_mxfp8_output_without_the_package(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.models.minimax_m3.nvidia import msa_cutlass_sparse_decode as decode
+
+    monkeypatch.setattr(
+        decode,
+        "_MSA_MXFP8_OUTPUT_KEYWORDS",
+        (("vllm.third_party.no_such_msa.api", "fmha_sm100", ("out_mxfp8",)),),
+    )
+    assert decode.msa_supports_mxfp8_output.__wrapped__() is False
+
+
+def test_msa_cutlass_decode_refuses_mxfp8_output_without_msa49(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On MSA kernels without the MXFP8 output, `output_mxfp8` raises a clear
+    error naming vllm-project/MSA#49 and the pin, and launches nothing."""
+    from vllm.third_party.fmha_sm100 import api as fmha_api
+
+    from vllm.models.minimax_m3.nvidia import msa_cutlass_sparse_decode as decode
+
+    calls: list[dict] = []
+    monkeypatch.setattr(
+        fmha_api, "fmha_sm100", lambda *args, **kwargs: calls.append(kwargs)
+    )
+    monkeypatch.setattr(decode, "msa_supports_mxfp8_output", lambda: False)
+    num_tokens, num_q_heads = 4, 16
+    with pytest.raises(NotImplementedError, match=r"MSA#49.*fmha_sm100\.cmake"):
+        msa_cutlass_sparse_decode(
+            torch.empty(num_tokens, num_q_heads, HEAD_DIM, dtype=torch.float8_e4m3fn),
+            torch.zeros(
+                (1, 2, BLOCK_SIZE, HEAD_DIM // 2 + HEAD_DIM // 16), dtype=torch.uint8
+            ),
+            torch.zeros(num_tokens, 1, TOPK, dtype=torch.int32),
+            None,
+            MSACutlassDecodeMetadata(
+                plan=object(), page_table=torch.zeros(1, 1, dtype=torch.int32)
+            ),
+            scale=SM_SCALE,
+            q_scale_float=1.0,
+            k_scale_float=1.0,
+            v_scale_float=1.0,
+            k_scale=torch.ones(1),
+            v_scale=torch.ones(1),
+            output_mxfp8=(
+                torch.empty(
+                    num_tokens, num_q_heads * HEAD_DIM, dtype=torch.float8_e4m3fn
+                ),
+                torch.empty(128 * num_q_heads * HEAD_DIM // 32, dtype=torch.uint8),
+            ),
+        )
+    assert not calls
 
 
 @pytest.mark.parametrize(
