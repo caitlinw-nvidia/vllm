@@ -197,6 +197,7 @@ if TYPE_CHECKING:
     VLLM_DP_MASTER_IP: str = "127.0.0.1"
     VLLM_DP_MASTER_PORT: int = 0
     VLLM_RANDOMIZE_DP_DUMMY_INPUTS: bool = False
+    VLLM_DP_SHARDED_LM_HEAD: bool = False
     VLLM_RAY_DP_PACK_STRATEGY: Literal["strict", "fill", "span"] = "strict"
     VLLM_RAY_DP_PLACEMENT_NODE_IPS: str = ""
     VLLM_RAY_EXTRA_ENV_VAR_PREFIXES_TO_COPY: str = ""
@@ -1649,6 +1650,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Randomize inputs during dummy runs when using Data Parallel
     "VLLM_RANDOMIZE_DP_DUMMY_INPUTS": lambda: (
         os.environ.get("VLLM_RANDOMIZE_DP_DUMMY_INPUTS", "0") == "1"
+    ),
+    # With data parallelism and no tensor parallelism (Model Runner V2), shard
+    # the vocabulary of the LM head, and of a DSpark drafter's head and Markov
+    # head, over the DP ranks, and verify and draft vocab-sharded
+    # (v1/worker/gpu/sample/dp_vocab_shard.py). Needs NVLink multicast.
+    "VLLM_DP_SHARDED_LM_HEAD": lambda: (
+        os.getenv("VLLM_DP_SHARDED_LM_HEAD", "0").strip().lower() in ("1", "true")
     ),
     # Strategy to pack the data parallel ranks for Ray.
     # Available options:

@@ -84,6 +84,37 @@ def test_logits_processing_cache_matches_request_features(
     assert sampler.may_mask_logits[3] == may_mask
 
 
+@pytest.mark.parametrize(
+    ("sampling_params", "needs_full_vocab"),
+    [
+        pytest.param(SamplingParams(), False, id="defaults"),
+        pytest.param(SamplingParams(temperature=0.7), False, id="temperature"),
+        pytest.param(SamplingParams(top_p=0.9), False, id="top-p"),
+        pytest.param(SamplingParams(top_k=10), True, id="top-k"),
+        pytest.param(SamplingParams(min_p=0.1), True, id="min-p"),
+        pytest.param(SamplingParams(logprobs=2), True, id="logprobs"),
+        pytest.param(
+            SamplingParams(logprob_token_ids=[1]), True, id="logprob-token-ids"
+        ),
+        pytest.param(SamplingParams(logit_bias={1: 1.0}), True, id="logit-bias"),
+        pytest.param(SamplingParams(frequency_penalty=0.1), True, id="penalty"),
+        pytest.param(
+            SamplingParams(thinking_token_budget=3), True, id="thinking-budget"
+        ),
+    ],
+)
+def test_needs_full_vocab_matches_request_features(
+    sampling_params: SamplingParams, needs_full_vocab: bool
+):
+    """Vocab-sharded sampling (VLLM_DP_SHARDED_LM_HEAD) serves requests that
+    need only temperature and top-p over the vocabulary."""
+    sampler = _make_sampler()
+    sampler.add_request(2, SamplingParams.for_sampler_warmup())
+    sampler.add_request(2, sampling_params=sampling_params)
+
+    assert sampler.needs_full_vocab[2] == needs_full_vocab
+
+
 def test_logits_processing_cache_is_overwritten_when_slot_is_reused():
     sampler = _make_sampler()
     sampler.add_request(3, SamplingParams.for_sampler_warmup())

@@ -60,6 +60,7 @@ def test_prompt_tail_keeps_decode_graph_bound(monkeypatch, eligible, expected_bo
         encoder_cache=None,
         pcp_manager=None,
         is_encoder_decoder=False,
+        dp_vocab_shard=None,
     )
     runner.gather_batch_req_state.return_value = (
         SimpleNamespace(num_tokens=8, has_prefill=True, decode_graph_eligible=eligible),
