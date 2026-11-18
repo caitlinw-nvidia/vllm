@@ -48,6 +48,7 @@ if TYPE_CHECKING:
     VLLM_LOG_STATS_INTERVAL: float = 10.0
     VLLM_TRACE_FUNCTION: int = 0
     VLLM_USE_FLASHINFER_SAMPLER: bool = True
+    VLLM_TOPP_SPLIT_FUSED: bool = False
     VLLM_PP_LAYER_PARTITION: str | None = None
     VLLM_CPU_KVCACHE_SPACE: int | None = None
     VLLM_CPU_OMP_THREADS_BIND: str = "auto"
@@ -929,6 +930,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         bool(int(os.environ["VLLM_USE_FLASHINFER_SAMPLER"]))
         if "VLLM_USE_FLASHINFER_SAMPLER" in os.environ
         else True
+    ),
+    # Run the small-batch split top-p pipeline of the Triton top-k/top-p
+    # sampler as one kernel instead of seven launches (CUDA only). The kept
+    # set is bitwise that of the multi-launch pipeline.
+    "VLLM_TOPP_SPLIT_FUSED": lambda: (
+        os.getenv("VLLM_TOPP_SPLIT_FUSED", "0").strip().lower() in ("1", "true")
     ),
     # Pipeline stage partition strategy
     "VLLM_PP_LAYER_PARTITION": lambda: os.getenv("VLLM_PP_LAYER_PARTITION", None),

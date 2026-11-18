@@ -867,6 +867,85 @@ class TestTritonTopkTopp:
         assert torch.equal(kept_ties, torch.arange(num_ties) < num_kept_ties)
 
 
+@pytest.mark.skipif(
+    not (HAS_TRITON and current_platform.is_cuda()),
+    reason="VLLM_TOPP_SPLIT_FUSED is CUDA only",
+)
+class TestTritonTopPSplitFused:
+    """VLLM_TOPP_SPLIT_FUSED=1: the split top-p pipeline in one launch must
+    mask exactly as the multi-launch pipeline does."""
+
+    @pytest.fixture(autouse=True)
+    def setup(self, monkeypatch: pytest.MonkeyPatch):
+        import vllm.v1.sample.ops.topk_topp_triton as tt
+
+        torch.set_default_device(DEVICE_TYPE)
+        self.generator = Generator(device=DEVICE_TYPE).manual_seed(7)
+        self.tt = tt
+        self.monkeypatch = monkeypatch
+        current_platform.register_triton_kernel_overrides()
+
+    def _both(self, logits, k, p, repeats: int = 2):
+        """Mask with the pipeline, then with the fused kernel `repeats` times
+        (every launch must leave its counters zeroed for the next one)."""
+        tt = self.tt
+        self.monkeypatch.setattr(tt, "_topp_split_fused_enabled", False)
+        expected = tt.apply_top_k_top_p_triton(logits.clone(), k, p)
+        self.monkeypatch.setattr(tt, "_topp_split_fused_enabled", True)
+        num_sm = current_platform.num_compute_units(logits.device.index)
+        assert tt._topp_split_fused_fits(logits, num_sm)
+        for _ in range(repeats):
+            actual = tt.apply_top_k_top_p_triton(logits.clone(), k, p)
+            assert torch.equal(actual, expected)
+
+    @pytest.mark.parametrize("batch_size", [1, 3, 8, 33, 64])
+    @pytest.mark.parametrize("vocab_size", [1024, 32000, 151936, 200064])
+    def test_topp_only(self, batch_size: int, vocab_size: int):
+        logits = torch.randn(
+            batch_size, vocab_size, generator=self.generator, dtype=torch.float32
+        )
+        logits *= torch.rand(batch_size, 1, generator=self.generator) * 8
+        p = torch.rand(batch_size, generator=self.generator) * 0.98 + 0.01
+        p[::5] = 1.0
+        self._both(logits, None, p)
+
+    @pytest.mark.parametrize("batch_size", [8, 64])
+    def test_topk_and_topp(self, batch_size: int):
+        vocab_size = 200064
+        logits = torch.randn(
+            batch_size, vocab_size, generator=self.generator, dtype=torch.float32
+        )
+        k = torch.randint(
+            1, 100, (batch_size,), generator=self.generator, dtype=torch.int32
+        )
+        p = torch.rand(batch_size, generator=self.generator) * 0.9 + 0.1
+        k[1::3] = vocab_size
+        p[2::4] = 1.0
+        self._both(logits, k, p)
+
+    def test_ties_neginf_and_forced_logit(self):
+        batch_size, vocab_size = 6, 151936
+        logits = torch.randn(
+            batch_size, vocab_size, generator=self.generator, dtype=torch.float32
+        )
+        # A tie group the boundary lands in, spread over many tiles.
+        tie_idx = torch.arange(4096) * 37
+        logits[0] = -8.0
+        logits[0, tie_idx] = 0.0
+        logits[0, -64:] = 4.0
+        # Mostly masked rows, an all-masked row and a uniform row.
+        masked = torch.randperm(vocab_size, generator=self.generator)[:5000]
+        logits[1, masked] = float("-inf")
+        logits[2] = float("-inf")
+        logits[2, :30] = torch.randn(30, generator=self.generator)
+        logits[3] = float("-inf")
+        logits[4] = 0.5
+        # A forced end-of-thinking logit.
+        logits[5, 13] = 1e9
+        p = torch.tensor([0.75, 0.9, 0.5, 0.9, 0.3, 0.95])
+        self._both(logits, None, p, repeats=3)
+
+
 # =============================================================================
 # FlashInfer top-k/top-p robustness tests
 # =============================================================================
