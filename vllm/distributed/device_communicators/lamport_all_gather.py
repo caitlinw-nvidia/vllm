@@ -22,14 +22,16 @@
 #
 # FlashInfer's NOTICE: FlashInfer / Copyright 2025-2026 NVIDIA /
 # Copyright 2023-2026 FlashInfer community (https://flashinfer.ai/)
-"""A TP all-gather over NVLink multicast with a Lamport mailbox, for the
-specialized decode.
+"""An all-gather over NVLink multicast with a Lamport mailbox, for small
+tensors on the critical path.
 
-The specialized decode gathers small tensors across the TP group on its
-critical path: each dense indexer layer of a row-sharded decode step gathers
-its top-k rows (and the candidate source its candidate blocks), and every step
-gathers the vocab-parallel logits. A few hundred kilobytes at most, so the
-latency of the collective, not its bandwidth, is what counts.
+DeepSeek-V4.1's specialized decode, for one, gathers small tensors across the
+TP group on its critical path: each dense indexer layer of a row-sharded
+decode step gathers its top-k rows (and the candidate source its candidate
+blocks), and every step gathers the vocab-parallel logits. A few hundred
+kilobytes at most, so the latency of the collective, not its bandwidth, is
+what counts. `LamportAllGather` gathers over the TP group; the kernel
+(`_AllGatherKernel`) takes a mailbox on any group.
 
 vLLM's custom all-gather has a Lamport kernel for NVLink multicast
 (`mnnvl_lamport_all_gather`), but it never waits for the rank's own
@@ -43,7 +45,7 @@ is a gather of the same shape that cannot leave a word behind.
 The mailbox is symmetric memory with a multicast mapping, laid out as
 16-byte packs::
 
-    mailbox[generation][rank][pack]    3 generations x TP ranks x capacity
+    mailbox[generation][rank][pack]    3 generations x ranks x capacity
 
 A call runs one kernel, one thread a 16-byte pack of the rank's input:
 
@@ -84,8 +86,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute.runtime import make_fake_stream
 from cutlass.cutlass_dsl import T, dsl_user_op
 
-from vllm.distributed import get_tp_group
-from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
+from vllm.distributed.parallel_state import get_tp_group
 
 THREADS = 128
 PACK_BYTES = 16
@@ -94,6 +95,11 @@ SENTINEL = 0x80000000
 # state words
 GENERATION = 0
 ARRIVALS = 1
+
+
+def current_cu_stream() -> cuda.CUstream:
+    """The current torch CUDA stream, as the kernel's launch stream."""
+    return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
 
 # The PTX helpers below follow the inline-asm wrappers of FlashInfer's

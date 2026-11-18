@@ -8,9 +8,9 @@ times faster than the NCCL ring. The executor's `LamportAllGather` takes the
 logits when they fit, by size alone, so every TP rank takes the same path;
 larger ones go to NCCL. vLLM's custom all-gather is not used: its MNNVL
 Lamport kernel never waits for a rank's own multicast copy (see
-`ops.cute_dsl.all_gather`). The all-gather's mailbox also serves the
-row-sharded indexers, so the logits must be gathered on the forward stream
-after any side stream has rejoined it.
+`vllm.distributed.device_communicators.lamport_all_gather`). The all-gather's
+mailbox also serves the row-sharded indexers, so the logits must be gathered
+on the forward stream after any side stream has rejoined it.
 """
 
 from typing import TYPE_CHECKING
