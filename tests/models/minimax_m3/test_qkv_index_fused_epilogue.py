@@ -4,7 +4,8 @@
 (ops/qkv_index_fused_epilogue.py) vs the production chain: mxfp8_e4m3_quantize
 -> flashinfer mm_mxfp8 -> fused_minimax_m3_qknorm_rope_kv_insert.
 
-Each case runs both tile configs (1-SM and 2-SM), which must match bitwise,
+Each case runs both tile configs (1-SM and 2-SM), and for small M the small-M
+config with and without its weight prefetch, which must all match bitwise,
 and compares them to the chain: bf16 q within tolerances, the quantized
 outputs (fp8 q / index_q, NVFP4 caches) code by code. The chain rounds the
 GEMM output to bf16 first, so values near a rounding boundary land one code
@@ -163,6 +164,7 @@ def _check_cache(name, got, want, slots, bs):
     [
         pytest.param(dict(tp=1, M=1), id="tp1-m1"),
         pytest.param(dict(tp=1, M=37), id="tp1-m37"),
+        pytest.param(dict(tp=4, M=64, q="fp8"), id="tp4-m64-fp8q"),
         pytest.param(dict(tp=1, M=1000), id="tp1-m1000"),
         pytest.param(dict(tp=1, M=4096, q="fp8"), id="tp1-m4096-fp8q"),
         pytest.param(dict(tp=1, M=32768, q="fp8"), id="tp1-m32768-fp8q"),
@@ -183,6 +185,7 @@ def test_qkv_index_fused_epilogue(case):
     import flashinfer
 
     from vllm.models.minimax_m3.nvidia.ops.qkv_index_fused_epilogue import (
+        SMALL_M_ROWS,
         minimax_m3_qkv_index_fused_epilogue,
     )
 
@@ -220,8 +223,16 @@ def test_qkv_index_fused_epilogue(case):
         kv_v_scale=torch.tensor([kv_scales[1]], device="cuda"),
     )  # fmt: skip
 
+    # (cta_group, small_m, prefetch_weights): the 1-SM and 2-SM tile configs,
+    # and for small M the small-M config with and without the weight prefetch
+    configs: list[tuple[int, bool, bool | None]] = [
+        (1, False, None),
+        (2, False, None),
+    ]
+    if M <= SMALL_M_ROWS:
+        configs += [(1, True, None), (1, True, False)]
     outs = []
-    for cta_group in (1, 2):
+    for cta_group, small_m, prefetch_weights in configs:
         kv, ic = caches()
         q = torch.empty_like(q_ref) if q_mode != "fp8" else None
         q8 = torch.empty_like(q8_ref) if q_mode != "bf16" else None
@@ -232,13 +243,15 @@ def test_qkv_index_fused_epilogue(case):
             slot_mapping=sm, index_slot_mapping=ism, kv_cache=kv, index_cache=ic,
             q_out=q, index_q_out=iq, q_fp8_out=q8, q_fp8_scale=Q_FP8_SCALE,
             k_scale=kv_scales[0], v_scale=kv_scales[1], cta_group=cta_group,
+            small_m=small_m, prefetch_weights=prefetch_weights,
         )  # fmt: skip
         outs.append((q, q8, iq, kv, ic))
 
-    # both tile configs write identical bytes
-    for a, b in zip(*outs):
-        if a is not None:
-            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+    # every tile config writes identical bytes
+    for other in outs[1:]:
+        for a, b in zip(outs[0], other):
+            if a is not None:
+                assert torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
     q, q8, iq, kv, ic = outs[0]
     if q is not None:
@@ -257,3 +270,33 @@ def test_qkv_index_fused_epilogue(case):
         outside = torch.ones_like(storage, dtype=torch.bool)
         outside.as_strided(c.size(), c.stride(), c.storage_offset()).fill_(False)
         assert (storage[outside] == CACHE_FILL).all(), "writes outside the view"
+
+
+@pytest.mark.parametrize("small_m", [False, True])
+def test_warmup_keys(monkeypatch, small_m):
+    """A layer's JIT warmup prebuilds the 1-SM and 2-SM tile configs, and with
+    small_m also the small-M config with its weight prefetch, the key
+    minimax_m3_qkv_index_fused_epilogue(small_m=True) runs for M <= 64."""
+    import vllm.models.minimax_m3.nvidia.ops.qkv_index_fused_epilogue as op
+
+    registered = []
+    monkeypatch.setattr(
+        op._JIT, "register_warmup", lambda **fields: registered.append(fields)
+    )
+    op.register_qkv_index_fused_epilogue_warmup(
+        has_q=False,
+        has_qfp8=True,
+        nkv=1,
+        block_size=128,
+        weight_bytes=0,
+        small_m=small_m,
+    )
+    (fields,) = registered
+    configs = [
+        (key.cta_group, key.small_m, key.prefetch_weights)
+        for key in op._JIT.get_warmup_keys(**fields)
+    ]
+    expected = [(1, False, False), (2, False, False)]
+    if small_m:
+        expected.append((1, True, True))
+    assert configs == expected
