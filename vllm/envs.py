@@ -355,6 +355,8 @@ if TYPE_CHECKING:
     VLLM_DEBUG_WORKSPACE: bool = False
     VLLM_DISABLE_SHARED_EXPERTS_STREAM: bool = False
     VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION: bool = False
+    VLLM_MEGAMOE_NVFP4_ROW_STAGING: bool = False
+    VLLM_MEGAMOE_STAGING_OVERLAP: bool = False
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES: int = 0
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
@@ -2466,6 +2468,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # SM100 kernel as the routed FP4 experts.
     "VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION": lambda: bool(
         int(os.getenv("VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION", "0"))
+    ),
+    # NVFP4 DeepGEMM MegaMoE: stage the inputs with the row-block kernel
+    # (the same bytes).
+    "VLLM_MEGAMOE_NVFP4_ROW_STAGING": lambda: (
+        os.getenv("VLLM_MEGAMOE_NVFP4_ROW_STAGING", "0").strip().lower()
+        in ("1", "true")
+    ),
+    # NVFP4 DeepGEMM MegaMoE: stage the hidden states on the aux stream while
+    # the router GEMM runs (row-block kernel).
+    "VLLM_MEGAMOE_STAGING_OVERLAP": lambda: (
+        os.getenv("VLLM_MEGAMOE_STAGING_OVERLAP", "0").strip().lower() in ("1", "true")
     ),
     # Size cap for the lm_head skinny-GEMM (wvSplitK) weight guard: weights
     # larger than this skip the skinny path at 1 < n <= 5 (see
