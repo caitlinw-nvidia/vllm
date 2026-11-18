@@ -236,6 +236,7 @@ if TYPE_CHECKING:
     VLLM_MINIMAX_M3_DSPARK_NORM_MXFP8: bool = False
     VLLM_MINIMAX_M3_MSA_MXFP8_OUTPUT: bool = False
     VLLM_MINIMAX_M3_QKV_FUSED_EPILOGUE_MIN_TOKENS: str = ""
+    VLLM_MINIMAX_M3_INPUT_NORM_MXFP8: bool = False
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
@@ -1854,6 +1855,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # included). Empty keeps the model's default (512).
     "VLLM_MINIMAX_M3_QKV_FUSED_EPILOGUE_MIN_TOKENS": lambda: os.getenv(
         "VLLM_MINIMAX_M3_QKV_FUSED_EPILOGUE_MIN_TOKENS", ""
+    ),
+    # MiniMax-M3 only, at TP 1: the input norm of a layer that completes the
+    # previous FFN's deferred all-reduce writes qkv_proj's MXFP8 input itself.
+    # No effect at TP > 1.
+    "VLLM_MINIMAX_M3_INPUT_NORM_MXFP8": lambda: (
+        os.getenv("VLLM_MINIMAX_M3_INPUT_NORM_MXFP8", "0") == "1"
     ),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
     # reduce-scatter using the SM100 BF16/MXFP8 GEMM-RS kernel (Kimi-K3
