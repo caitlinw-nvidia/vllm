@@ -235,6 +235,7 @@ if TYPE_CHECKING:
     VLLM_MINIMAX_M3_DSPARK_SHARDED_CONTEXT_FC: bool = False
     VLLM_MINIMAX_M3_DSPARK_NORM_MXFP8: bool = False
     VLLM_MINIMAX_M3_MSA_MXFP8_OUTPUT: bool = False
+    VLLM_MINIMAX_M3_QKV_FUSED_EPILOGUE_MIN_TOKENS: str = ""
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
@@ -1847,6 +1848,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernel. Needs MSA kernels with the optional MXFP8 output.
     "VLLM_MINIMAX_M3_MSA_MXFP8_OUTPUT": lambda: (
         os.getenv("VLLM_MINIMAX_M3_MSA_MXFP8_OUTPUT", "0") == "1"
+    ),
+    # MiniMax-M3 only: the smallest batch whose qkv_proj runs the fused
+    # QKV+indexer epilogue, a positive integer (1: every batch, decode
+    # included). Empty keeps the model's default (512).
+    "VLLM_MINIMAX_M3_QKV_FUSED_EPILOGUE_MIN_TOKENS": lambda: os.getenv(
+        "VLLM_MINIMAX_M3_QKV_FUSED_EPILOGUE_MIN_TOKENS", ""
     ),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
     # reduce-scatter using the SM100 BF16/MXFP8 GEMM-RS kernel (Kimi-K3
