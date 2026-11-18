@@ -1341,11 +1341,13 @@ def test_metadata_graph_replay_matches_eager_build(monkeypatch, readers):
 # ------------------------------------------------- DSpark Markov sampling
 
 MARKOV_VOCAB = 129280  # DeepSeek-V4.1's vocabulary
+# MiniMax-M3.1's: 2^17 entries or more take the candidate key's 18-bit index.
+MARKOV_WIDE_VOCAB = 200064
 MARKOV_STEPS = 5
 MARKOV_QUERY = 6  # draft query rows per request; the anchor token is the first
 
 
-def _markov_case(dtype: torch.dtype) -> SimpleNamespace:
+def _markov_case(dtype: torch.dtype, vocab: int = MARKOV_VOCAB) -> SimpleNamespace:
     """Four request rows, the last a padding row (request-state index -1), at
     temperatures 0, 1 and 0.6. The Markov weights are integer multiples of
     1/16, so every bias element is an exact sum whatever the reduction order,
@@ -1360,16 +1362,17 @@ def _markov_case(dtype: torch.dtype) -> SimpleNamespace:
     states = torch.tensor([3, 0, 5, -1], device=DEVICE)
     temperature = torch.zeros(max_reqs, dtype=torch.float32, device=DEVICE)
     temperature[states[:3]] = torch.tensor([0.0, 1.0, 0.6], device=DEVICE)
-    base = torch.randn(rows, MARKOV_STEPS, MARKOV_VOCAB, generator=gen, device=DEVICE)
+    base = torch.randn(rows, MARKOV_STEPS, vocab, generator=gen, device=DEVICE)
     return SimpleNamespace(
         rows=rows,
         max_reqs=max_reqs,
-        embed=ternary(MARKOV_VOCAB, RANK_DIM),
-        head=ternary(MARKOV_VOCAB, RANK_DIM) / 16,
+        vocab=vocab,
+        embed=ternary(vocab, RANK_DIM),
+        head=ternary(vocab, RANK_DIM) / 16,
         base=(base * 4).to(dtype),
         input_ids=torch.randint(
             0,
-            MARKOV_VOCAB,
+            vocab,
             (rows * MARKOV_QUERY,),
             generator=gen,
             device=DEVICE,
@@ -1388,7 +1391,7 @@ def _markov_outputs(case: SimpleNamespace) -> tuple[torch.Tensor, torch.Tensor]:
     cache = torch.zeros(
         case.max_reqs,
         MARKOV_STEPS,
-        MARKOV_VOCAB,
+        case.vocab,
         dtype=case.base.dtype,
         device=DEVICE,
     )
@@ -1418,16 +1421,17 @@ def _markov_eager(case, cache, tokens):
         tokens[: case.rows, i] = prev
 
 
+@pytest.mark.parametrize("vocab", [MARKOV_VOCAB, MARKOV_WIDE_VOCAB])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-def test_sharded_markov_chain_matches_eager(dtype):
+def test_sharded_markov_chain_matches_eager(dtype, vocab):
     """The vocabulary-sharded chain on one rank (the whole head) draws the
     eager loop's tokens and caches its logits bitwise, eagerly and replayed
-    from a CUDA graph."""
-    case = _markov_case(dtype)
+    from a CUDA graph, below and above 2^17 vocabulary entries."""
+    case = _markov_case(dtype, vocab)
     want_cache, want_tokens = _markov_outputs(case)
     _markov_eager(case, want_cache, want_tokens)
     sampler = make_sharded_sampler(
-        case.embed, case.head, MARKOV_VOCAB, MARKOV_STEPS, dtype, None, case.max_reqs
+        case.embed, case.head, vocab, MARKOV_STEPS, dtype, None, case.max_reqs
     )
     assert sampler is not None and sampler.supports(case.rows, case.base)
     cache, tokens = _markov_outputs(case)
