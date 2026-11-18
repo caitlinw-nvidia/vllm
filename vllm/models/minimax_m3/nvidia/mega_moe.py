@@ -192,10 +192,29 @@ class MiniMaxM3MegaMoEExperts(DeepGemmMegaMoEExperts):
 
         Staging the hidden states needs no routing, so with
         VLLM_MEGAMOE_STAGING_OVERLAP=1 it runs on the aux stream beside the
-        router GEMM.
+        router GEMM. With VLLM_MEGAMOE_FUSED_ROUTING=1 the router GEMM's
+        split-K partials are reduced, routed and staged in one kernel.
         """
         with self.staging_hidden_states(hidden_states) as staged:
-            router_logits, _ = gate(hidden_states)
+            routing = self.sigmoid_router_partials(
+                gate,
+                hidden_states,
+                e_score_correction_bias,
+                self.top_k,
+                renormalize=True,
+                routed_scaling_factor=routed_scaling_factor,
+            )
+            if routing is None:
+                router_logits, _ = gate(hidden_states)
+        if routing is not None:
+            return self(
+                hidden_states,
+                None,
+                None,
+                shared_experts=shared_experts,
+                hidden_states_staged=staged,
+                routing=routing,
+            )
         topk_weights, topk_ids = fused_topk_bias(
             hidden_states=hidden_states,
             gating_output=router_logits,

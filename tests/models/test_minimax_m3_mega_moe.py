@@ -358,14 +358,39 @@ def _route_and_forward(moe, x: torch.Tensor) -> torch.Tensor:
     )
 
 
-@pytest.mark.parametrize("num_tokens", [1, 45, 200])
-def test_mega_moe_staging_overlap_changes_no_output_byte(
-    dist_init, monkeypatch, num_tokens
-):
-    """VLLM_MEGAMOE_STAGING_OVERLAP=1 stages the hidden states on the aux
-    stream beside MiniMax-M3's router GEMM; the block output is unchanged."""
+_STAGING_FLAGS = (
+    "VLLM_MEGAMOE_STAGING_OVERLAP",
+    "VLLM_MEGAMOE_NVFP4_ROW_STAGING",
+    "VLLM_MEGAMOE_FUSED_ROUTING",
+)
+
+
+def _clear_staging_flag_caches() -> None:
     from vllm.model_executor.layers.fused_moe import prepare_megamoe as pm
 
+    pm.megamoe_staging_overlap_enabled.cache_clear()
+    pm.nvfp4_row_staging_enabled.cache_clear()
+    pm.megamoe_fused_routing_enabled.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ("VLLM_MEGAMOE_STAGING_OVERLAP",),
+        ("VLLM_MEGAMOE_NVFP4_ROW_STAGING", "VLLM_MEGAMOE_FUSED_ROUTING"),
+        _STAGING_FLAGS,
+    ],
+)
+@pytest.mark.parametrize("num_tokens", [1, 45, 200])
+def test_mega_moe_staging_flags_change_no_output_byte(
+    dist_init, monkeypatch, num_tokens, flags
+):
+    """MiniMax-M3's MegaMoE staging options (the hidden states staged on the
+    aux stream beside the router GEMM, the row-block staging kernel, and the
+    router's split-K reduction, top-k and staging in one kernel) leave the
+    block output unchanged. This small block's router runs another GEMM tier,
+    so the fused routing declines here and the stock chain runs;
+    test_mega_moe_fused_routing_runs_and_changes_no_output_byte runs it."""
     torch.manual_seed(0)
     moe, config = _mega_moe_block()
     _load_random_checkpoint(moe, config)
@@ -376,20 +401,94 @@ def test_mega_moe_staging_overlap_changes_no_output_byte(
         * torch.logspace(-2, 1, num_tokens, device="cuda")[:, None]
     ).to(torch.bfloat16)
 
-    def run(overlap: bool) -> torch.Tensor:
-        pm.megamoe_staging_overlap_enabled.cache_clear()
-        if overlap:
-            monkeypatch.setenv("VLLM_MEGAMOE_STAGING_OVERLAP", "1")
-        else:
-            monkeypatch.delenv("VLLM_MEGAMOE_STAGING_OVERLAP", raising=False)
+    def run(enabled: tuple[str, ...]) -> torch.Tensor:
+        for flag in _STAGING_FLAGS:
+            if flag in enabled:
+                monkeypatch.setenv(flag, "1")
+            else:
+                monkeypatch.delenv(flag, raising=False)
+        _clear_staging_flag_caches()
         try:
             out = _route_and_forward(moe, x)
             torch.accelerator.synchronize()
             return out
         finally:
-            pm.megamoe_staging_overlap_enabled.cache_clear()
+            _clear_staging_flag_caches()
 
-    ref = run(overlap=False)
-    out = run(overlap=True)
+    ref = run(())
+    out = run(flags)
     assert torch.isfinite(ref).all()
     assert torch.equal(out, ref)
+
+
+# MiniMax-M3.1's router shape: GateLinear((6144, 128)) runs the fp32 router
+# GEMM tier, whose split-K partials the fused routing takes.
+_M31_ROUTER = dict(hidden_size=6144, num_experts=128, top_k=8)
+
+
+def _m31_router_block(num_redundant: int = 0):
+    """A MegaMoE block at MiniMax-M3.1's router shape with random weights."""
+    moe, config = _mega_moe_block(**_M31_ROUTER, num_redundant=num_redundant)
+    _load_random_checkpoint(moe, config)
+    moe.gate.weight.data.normal_(std=config.hidden_size**-0.5)
+    moe.e_score_correction_bias.data.normal_(std=0.1)
+    return moe, config
+
+
+@pytest.mark.parametrize(
+    ("capture", "num_redundant"),
+    [(False, 0), (True, 0), (True, 2)],
+    ids=["plain", "capture_fn", "eplb"],
+)
+@pytest.mark.parametrize("num_tokens", [1, 45, 200])
+def test_mega_moe_fused_routing_runs_and_changes_no_output_byte(
+    dist_init, monkeypatch, num_tokens, capture, num_redundant
+):
+    """With VLLM_MEGAMOE_FUSED_ROUTING=1 at MiniMax-M3.1's router shape, the
+    block takes forward(routing=...): one kernel reduces the router GEMM's
+    split-K partials, selects the top-k and stages the inputs. The output is
+    the stock chain's bytes, and a capture_fn (expert-load recording) gets the
+    stock chain's logical top-k ids, with and without EPLB replicas."""
+    from vllm.model_executor.layers.fused_moe import deep_gemm_mega_moe as dgmm
+
+    torch.manual_seed(0)
+    moe, config = _m31_router_block(num_redundant)
+    x = (
+        torch.randn(num_tokens, config.hidden_size, device="cuda")
+        * torch.logspace(-2, 1, num_tokens, device="cuda")[:, None]
+    ).to(torch.bfloat16)
+    fused_calls: list[int] = []
+    route_and_stage = dgmm.route_and_stage_megamoe_nvfp4
+
+    def spy(*args, **kwargs):
+        fused_calls.append(num_tokens)
+        return route_and_stage(*args, **kwargs)
+
+    monkeypatch.setattr(dgmm, "route_and_stage_megamoe_nvfp4", spy)
+    captured: list[torch.Tensor] = []
+    if capture:
+        moe.experts.capture_fn = lambda ids: captured.append(ids.clone().long())
+
+    def run(fused: bool) -> torch.Tensor:
+        for flag in ("VLLM_MEGAMOE_NVFP4_ROW_STAGING", "VLLM_MEGAMOE_FUSED_ROUTING"):
+            if fused:
+                monkeypatch.setenv(flag, "1")
+            else:
+                monkeypatch.delenv(flag, raising=False)
+        _clear_staging_flag_caches()
+        try:
+            out = _route_and_forward(moe, x)
+            torch.accelerator.synchronize()
+            return out
+        finally:
+            _clear_staging_flag_caches()
+
+    ref = run(False)
+    assert not fused_calls
+    out = run(True)
+    assert fused_calls == [num_tokens]
+    assert torch.isfinite(ref).all()
+    assert torch.equal(out, ref)
+    if capture:
+        assert len(captured) == 2
+        assert torch.equal(captured[1], captured[0])
