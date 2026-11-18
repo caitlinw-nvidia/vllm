@@ -340,6 +340,7 @@ if TYPE_CHECKING:
     VLLM_KV_OFFLOAD_MAX_BATCH_DESCRIPTORS: int = 0
     VLLM_KV_CONTIG_ALLOC: bool = False
     VLLM_KV_CONTIG_POOL: bool = False
+    VLLM_ASYNC_KV_LOAD_PREFILL_RESERVE_CHUNKS: str = "0"
     VLLM_WSL2_ENABLE_PIN_MEMORY: bool = False
     VLLM_DISABLE_LOG_LOGO: bool = False
     VLLM_LORA_DISABLE_PDL: bool = False
@@ -2352,6 +2353,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # allocating request's last block in place when the next IDs are free.
     # Implies VLLM_KV_CONTIG_ALLOC.
     "VLLM_KV_CONTIG_POOL": lambda: bool(int(os.getenv("VLLM_KV_CONTIG_POOL", "0"))),
+    # N >= 1: against async KV loads, an in-flight prefill reserves only the
+    # blocks its next N chunks of max_num_scheduled_tokens need, not its whole
+    # remaining sequence. Unset or 0: the whole sequence. Read as a string; the
+    # scheduler warns and leaves it off when it is not an integer.
+    "VLLM_ASYNC_KV_LOAD_PREFILL_RESERVE_CHUNKS": lambda: os.getenv(
+        "VLLM_ASYNC_KV_LOAD_PREFILL_RESERVE_CHUNKS", "0"
+    ),
     # On WSL2 with a compatible kernel (>= 4.19.121), pinned memory is
     # supported but disabled by default due to a small performance regression.
     # Set to 1 when pinned memory or UVA is required (e.g. CPU offloading
@@ -2631,6 +2639,8 @@ def compile_factors() -> dict[str, object]:
         # Changes block selection, not generated code.
         "VLLM_KV_CONTIG_ALLOC",
         "VLLM_KV_CONTIG_POOL",
+        # Changes scheduling, not generated code.
+        "VLLM_ASYNC_KV_LOAD_PREFILL_RESERVE_CHUNKS",
         "LOCAL_RANK",
         "CUDA_VISIBLE_DEVICES",
         "NO_COLOR",
