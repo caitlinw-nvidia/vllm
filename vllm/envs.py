@@ -232,6 +232,8 @@ if TYPE_CHECKING:
     VLLM_KIMI_K3_AUX_ATTN_RES_STREAM: bool = False
     VLLM_KIMI_K3_GEMM_AR: bool = True
     VLLM_MINIMAX_M3_DSPARK_SHARDED_MARKOV: bool = False
+    VLLM_MINIMAX_M3_DSPARK_SHARDED_CONTEXT_FC: bool = False
+    VLLM_MINIMAX_M3_DSPARK_NORM_MXFP8: bool = False
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
@@ -1822,6 +1824,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decode_backend=latency_specialized.
     "VLLM_MINIMAX_M3_DSPARK_SHARDED_MARKOV": lambda: (
         os.getenv("VLLM_MINIMAX_M3_DSPARK_SHARDED_MARKOV", "0").strip().lower()
+        in ("1", "true")
+    ),
+    # MiniMax-M3 DSpark drafter only: split the replicated, unquantized
+    # context fc over the TP ranks for draft steps of up to 64 rows (FP32
+    # partials, one all-reduce). CUDA; no effect with
+    # decode_backend=latency_specialized.
+    "VLLM_MINIMAX_M3_DSPARK_SHARDED_CONTEXT_FC": lambda: (
+        os.getenv("VLLM_MINIMAX_M3_DSPARK_SHARDED_CONTEXT_FC", "0").strip().lower()
+        in ("1", "true")
+    ),
+    # MiniMax-M3 DSpark drafter only: a draft norm whose only reader is a
+    # FlashInfer MXFP8 linear writes that linear's MXFP8 input itself. CUDA;
+    # no effect with decode_backend=latency_specialized.
+    "VLLM_MINIMAX_M3_DSPARK_NORM_MXFP8": lambda: (
+        os.getenv("VLLM_MINIMAX_M3_DSPARK_NORM_MXFP8", "0").strip().lower()
         in ("1", "true")
     ),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
