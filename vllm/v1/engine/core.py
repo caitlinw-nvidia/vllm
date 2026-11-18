@@ -63,6 +63,8 @@ from vllm.v1.core.kv_cache_planning import (
     get_global_kv_cache_groups,
     get_kv_cache_configs,
     get_pipeline_stages,
+    kv_connector_extensible_kv_cache_unsupported_reason,
+    reserve_kv_connector_device_memory,
     resolve_mamba_block_size,
 )
 from vllm.v1.core.kv_cache_utils import (
@@ -314,6 +316,10 @@ class EngineCore:
             # Disable it, everywhere, where it cannot be used.
             executor = self.model_executor
             reason = executor.extensible_kv_cache_unsupported_reason(layer_configs)
+            if reason is None:
+                reason = kv_connector_extensible_kv_cache_unsupported_reason(
+                    vllm_config
+                )
             if reason is None and draft_kv_pool_requested():
                 reason = (
                     "VLLM_DRAFT_KV_POOL lays the drafter's pool out after the "
@@ -359,6 +365,15 @@ class EngineCore:
         kv_cache_configs = get_kv_cache_configs(
             vllm_config, layer_configs, available_gpu_memory, global_kv_cache_groups
         )
+        if has_kv_cache:
+            # A KV connector may take part of the budget as device memory.
+            kv_cache_configs = reserve_kv_connector_device_memory(
+                vllm_config,
+                layer_configs,
+                available_gpu_memory,
+                global_kv_cache_groups,
+                kv_cache_configs,
+            )
         for kv_cache_config in kv_cache_configs:
             kv_cache_config.kv_cache_layout = vllm_config.cache_config.kv_cache_layout
 

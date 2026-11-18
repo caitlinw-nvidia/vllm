@@ -887,6 +887,11 @@ class KVCacheConfig:
     """Byte offset of each private device pool in the backing allocation, on a
     worker holding its layers. Pool 0 starts at byte 0."""
 
+    kv_connector_device_bytes: int = 0
+    """Bytes of this worker's KV cache memory budget that the KV connector
+    takes as device memory of its own
+    (`KVConnectorBase_V1.get_num_gpu_blocks_to_keep`); 0 if it takes none."""
+
     needs_kv_cache_zeroing: bool = field(init=False)
     """Whether newly allocated attention blocks must be zeroed before use.
 

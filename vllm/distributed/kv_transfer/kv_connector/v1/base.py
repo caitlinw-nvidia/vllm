@@ -235,6 +235,35 @@ class KVConnectorBase_V1(ABC):
         return False
 
     @classmethod
+    def extensible_kv_cache_unsupported_reason(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> str | None:
+        """Why the extensible KV cache cannot be used with this connector, if
+        so; the engine core then turns it off. E.g. the connector takes part of
+        the KV cache memory budget (`get_num_gpu_blocks_to_keep`), or its
+        workers allocate device memory when the connector is created, before
+        the KV cache is allocated from the profiled budget. Defaults to None."""
+        return None
+
+    @classmethod
+    def get_num_gpu_blocks_to_keep(
+        cls, vllm_config: "VllmConfig", kv_cache_config: "KVCacheConfig"
+    ) -> int | None:
+        """For a connector that takes the KV cache memory budget vLLM does not
+        need as device memory of its own (e.g. a GPU-memory segment of a KV
+        store): how many blocks of the shared pool vLLM keeps, given
+        `kv_cache_config`, worker 0's plan from the whole budget.
+
+        The engine core then plans the KV cache with that many blocks and hands
+        each worker's freed budget to its connector as
+        `KVCacheConfig.kv_connector_device_bytes`. A connector that returns a
+        count must also refuse the extensible KV cache
+        (`extensible_kv_cache_unsupported_reason`), whose size is not known
+        when the plan is made. Defaults to None: the plan is kept.
+        """
+        return None
+
+    @classmethod
     def supports_lookahead_block_hashes(
         cls, kv_transfer_config: "KVTransferConfig"
     ) -> bool:

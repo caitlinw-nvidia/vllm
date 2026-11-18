@@ -1670,6 +1670,92 @@ def get_kv_cache_configs(
     return kv_cache_configs
 
 
+def kv_connector_extensible_kv_cache_unsupported_reason(
+    vllm_config: VllmConfig,
+) -> str | None:
+    """Why the KV connector, if any, cannot use the extensible KV cache
+    (`KVConnectorBase_V1.extensible_kv_cache_unsupported_reason`)."""
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if kv_transfer_config is None or kv_transfer_config.kv_connector is None:
+        return None
+    from vllm.distributed.kv_transfer.kv_connector.factory import (
+        KVConnectorFactory,
+    )
+
+    connector_cls = KVConnectorFactory.get_connector_class(kv_transfer_config)
+    return connector_cls.extensible_kv_cache_unsupported_reason(kv_transfer_config)
+
+
+def device_kv_cache_bytes(kv_cache_config: KVCacheConfig) -> int:
+    """Bytes of the device backing allocation a worker's KV cache tensors place
+    their layers in (every device tensor's `size`)."""
+    return max(
+        (t.size for t in kv_cache_config.kv_cache_tensors if not t.host_resident),
+        default=0,
+    )
+
+
+def reserve_kv_connector_device_memory(
+    vllm_config: VllmConfig,
+    layer_configs: list[dict[str, KVCacheLayerConfig]],
+    available_memory: list[int],
+    global_kv_cache_groups: list[KVCacheGroup],
+    kv_cache_configs: list[KVCacheConfig],
+) -> list[KVCacheConfig]:
+    """Give the KV connector the part of the KV cache memory budget it asks to
+    take (`KVConnectorBase_V1.get_num_gpu_blocks_to_keep`).
+
+    `kv_cache_configs` is the plan from the whole budget. If the connector
+    keeps fewer shared-pool blocks than it, re-plan with that many blocks
+    (`num_gpu_blocks_override`) and record on each worker's config the device
+    bytes the smaller plan frees, which that worker's connector takes
+    (`KVCacheConfig.kv_connector_device_bytes`). Private pools keep their
+    blocks. Returns the configs to use.
+    """
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if (
+        kv_transfer_config is None
+        or kv_transfer_config.kv_connector is None
+        or not kv_cache_configs
+    ):
+        return kv_cache_configs
+    from vllm.distributed.kv_transfer.kv_connector.factory import (
+        KVConnectorFactory,
+    )
+
+    connector_cls = KVConnectorFactory.get_connector_class(kv_transfer_config)
+    num_blocks = connector_cls.get_num_gpu_blocks_to_keep(
+        vllm_config, kv_cache_configs[0]
+    )
+    if num_blocks is None:
+        return kv_cache_configs
+    if vllm_config.cache_config.enable_extensible_kv_cache:
+        raise ValueError(
+            f"The KV connector {kv_transfer_config.kv_connector!r} takes part of "
+            "the KV cache memory budget, which the extensible KV cache does not "
+            "fix in advance; its extensible_kv_cache_unsupported_reason must "
+            "refuse it."
+        )
+    num_blocks = min(num_blocks, kv_cache_configs[0].num_blocks)
+    vllm_config.cache_config.num_gpu_blocks_override = num_blocks
+    kept_configs = get_kv_cache_configs(
+        vllm_config, layer_configs, available_memory, global_kv_cache_groups
+    )
+    for whole, kept in zip(kv_cache_configs, kept_configs, strict=True):
+        kept.kv_connector_device_bytes = max(
+            device_kv_cache_bytes(whole) - device_kv_cache_bytes(kept), 0
+        )
+    logger.info(
+        "KV connector %s takes the KV cache budget beyond %d of %d blocks: "
+        "%s GiB of device memory per worker.",
+        kv_transfer_config.kv_connector,
+        kept_configs[0].num_blocks,
+        kv_cache_configs[0].num_blocks,
+        format_gib(kept_configs[0].kv_connector_device_bytes),
+    )
+    return kept_configs
+
+
 def resolve_mamba_block_size(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
