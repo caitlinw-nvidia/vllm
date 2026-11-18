@@ -246,6 +246,7 @@ if TYPE_CHECKING:
     VLLM_MOE_LOCALIZE_BACKFILL: bool = False
     VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_MEMSET_OVERLAP: bool = True
     VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS: bool = False
+    VLLM_NVFP4_PER_TOKEN_QUANT_SKIP_ZERO_FILL: bool = False
     VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR: str | None = None
     VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS: list[str] | None = None
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
@@ -1920,6 +1921,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fallback. EPLB uses the registered shards instead of the originals.
     "VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS": lambda: bool(
         int(os.getenv("VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS", "0"))
+    ),
+    # Per-token NVFP4 activation quantize (FlashInfer): allocate the outputs
+    # empty and call the out-variant, skipping the scale-factor zero fill.
+    "VLLM_NVFP4_PER_TOKEN_QUANT_SKIP_ZERO_FILL": lambda: (
+        os.getenv("VLLM_NVFP4_PER_TOKEN_QUANT_SKIP_ZERO_FILL", "0") == "1"
     ),
     # Control the cache sized used by the xgrammar compiler. The default
     # of 512 MB should be enough for roughly 1000 JSON schemas.
