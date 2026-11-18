@@ -17,6 +17,7 @@ from transformers import PreTrainedConfig
 
 from vllm.config import VllmConfig
 from vllm.distributed import get_ep_group
+from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_NVFP4,
     DeepGemmMegaMoEExperts,
@@ -29,6 +30,8 @@ from vllm.model_executor.models.utils import extract_layer_index
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.fused_moe import GateLinear
+
+logger = init_logger(__name__)
 
 # MiniMax-M3.1 QAT quantizes the FC2 input with a fixed global scale of 16;
 # checkpoints carry a placeholder `w2.input_global_scale` of 1.0.
@@ -88,13 +91,50 @@ def redirect_fused_shared_experts(
         yield name, weight
 
 
+def set_mega_moe_eplb_parameters(
+    model: nn.Module, layers: Iterable[nn.Module], vllm_config: VllmConfig
+) -> None:
+    """Fill in `model`'s MixtureOfExperts counts and register its MegaMoE layers
+    with EPLB.
+
+    Only the MegaMoE experts take redundant physical slots, so with EPLB off or
+    another MoE backend no layer is registered and EPLB stays off.
+    """
+    config = model.config
+    enable_eplb = vllm_config.parallel_config.enable_eplb
+    mega_moe = use_mega_moe(vllm_config)
+    if enable_eplb and not mega_moe:
+        logger.warning_once(
+            "MiniMax-M3 supports EPLB only with the deep_gemm_mega_moe MoE "
+            "backend; EPLB stays off for this model."
+        )
+    model.moe_layers = [
+        layer.block_sparse_moe.experts
+        for layer in layers
+        if enable_eplb and mega_moe and getattr(layer, "is_moe_layer", False)
+    ]
+    model.num_moe_layers = len(model.moe_layers)
+    model.num_expert_groups = 1
+    model.num_shared_experts = getattr(config, "n_shared_experts", 0) or 0
+    model.num_logical_experts = config.num_local_experts
+    model.num_routed_experts = config.num_local_experts
+    model.num_physical_experts = model.num_logical_experts
+    model.num_local_physical_experts = 0
+    if model.moe_layers:
+        model.num_physical_experts = model.moe_layers[0].num_experts
+        model.num_local_physical_experts = model.moe_layers[0].num_local_experts
+    model.num_redundant_experts = model.num_physical_experts - model.num_logical_experts
+
+
 class MiniMaxM3MegaMoEExperts(DeepGemmMegaMoEExperts):
     """MiniMax-M3.1 routed experts, and the shared expert when the kernel can
     fuse it, as one DeepGEMM NVFP4 MegaMoE launch over the EP group.
 
-    The experts are split evenly over the EP ranks. The SwiGLU-OAI activation
-    clamps at `swiglu_limit` with `swiglu_alpha` and an up offset of 1, and the
-    FC2 input is quantized with the QAT's fixed scale.
+    The physical experts (the logical ones plus EPLB's redundant replicas) are
+    split evenly over the EP ranks; routing stays logical and staging maps ids
+    to replicas. The SwiGLU-OAI activation clamps at `swiglu_limit` with
+    `swiglu_alpha` and an up offset of 1, and the FC2 input is quantized with
+    the QAT's fixed scale.
     """
 
     def __init__(
@@ -107,11 +147,15 @@ class MiniMaxM3MegaMoEExperts(DeepGemmMegaMoEExperts):
         prefix: str = "",
     ) -> None:
         ep_group = get_ep_group()
-        num_experts = config.num_local_experts
+        # EPLB replicas are extra physical experts; routing stays logical.
+        eplb_config = vllm_config.parallel_config.eplb_config
+        num_redundant = eplb_config.num_redundant_experts or 0
+        num_experts = config.num_local_experts + num_redundant
         if num_experts % ep_group.world_size != 0:
             raise ValueError(
-                f"MiniMax M3 MegaMoE needs num_experts={num_experts} divisible "
-                f"by the EP size {ep_group.world_size}."
+                f"MiniMax M3 MegaMoE needs num_experts={num_experts} (incl. "
+                f"{num_redundant} redundant) divisible by the EP size "
+                f"{ep_group.world_size}."
             )
         num_local_experts = num_experts // ep_group.world_size
         super().__init__(
@@ -119,6 +163,7 @@ class MiniMaxM3MegaMoEExperts(DeepGemmMegaMoEExperts):
             num_experts=num_experts,
             num_local_experts=num_local_experts,
             experts_start_idx=ep_group.rank_in_group * num_local_experts,
+            num_logical_experts=config.num_local_experts,
             top_k=top_k,
             hidden_size=config.hidden_size,
             intermediate_size=config.intermediate_size,

@@ -16,6 +16,7 @@ from vllm.models.minimax_m3.nvidia.mega_moe import (
     MEGA_MOE_FC2_INPUT_SCALE,
     MiniMaxM3MegaMoEExperts,
     redirect_fused_shared_experts,
+    set_mega_moe_eplb_parameters,
     use_mega_moe,
 )
 from vllm.platforms import current_platform
@@ -49,6 +50,42 @@ def test_mega_moe_is_gated_on_nvfp4_checkpoints(moe_backend, moe_quant_algo, exp
             use_mega_moe(vllm_config)
     else:
         assert use_mega_moe(vllm_config) is expected
+
+
+@pytest.mark.parametrize(
+    ("enable_eplb", "moe_backend", "num_moe_layers"),
+    [
+        (True, "deep_gemm_mega_moe", 2),
+        (False, "deep_gemm_mega_moe", 0),
+        (True, "auto", 0),
+    ],
+)
+def test_mega_moe_eplb_registers_the_mega_moe_layers(
+    enable_eplb, moe_backend, num_moe_layers
+):
+    """EPLB moves the MegaMoE experts only: with EPLB off or on another
+    backend no layer is registered, which leaves EPLB off for the model."""
+    experts = SimpleNamespace(num_experts=10, num_local_experts=5)
+    moe_layer = SimpleNamespace(
+        is_moe_layer=True, block_sparse_moe=SimpleNamespace(experts=experts)
+    )
+    layers = [SimpleNamespace(is_moe_layer=False), moe_layer, moe_layer]
+    vllm_config = _vllm_config(moe_backend, "NVFP4")
+    vllm_config.parallel_config.enable_eplb = enable_eplb
+    model = SimpleNamespace(config=SimpleNamespace(num_local_experts=8))
+    set_mega_moe_eplb_parameters(model, layers, vllm_config)
+    assert model.num_moe_layers == num_moe_layers
+    assert model.moe_layers == [experts] * num_moe_layers
+    assert model.num_logical_experts == model.num_routed_experts == 8
+    if num_moe_layers:
+        assert (model.num_physical_experts, model.num_local_physical_experts) == (
+            10,
+            5,
+        )
+        assert model.num_redundant_experts == 2
+    else:
+        assert model.num_physical_experts == 8
+        assert model.num_redundant_experts == 0
 
 
 def _load_checkpoint(moe, tensors: dict[str, torch.Tensor]) -> None:
@@ -90,7 +127,9 @@ def _fuse_experts(
     return fused
 
 
-def _mega_moe_block(num_experts=8, top_k=2, hidden_size=512, intermediate_size=256):
+def _mega_moe_block(
+    num_experts=8, top_k=2, hidden_size=512, intermediate_size=256, num_redundant=0
+):
     """An SM100 MiniMax-M3.1 MoE block on MegaMoE with an MXFP8 shared expert."""
     if not current_platform.is_device_capability_family(100):
         pytest.skip("DeepGEMM NVFP4 MegaMoE requires SM100")
@@ -120,6 +159,7 @@ def _mega_moe_block(num_experts=8, top_k=2, hidden_size=512, intermediate_size=2
         kernel_config=KernelConfig(moe_backend="deep_gemm_mega_moe")
     )
     vllm_config.scheduler_config.max_num_batched_tokens = 256
+    vllm_config.parallel_config.eplb_config.num_redundant_experts = num_redundant
     with set_current_vllm_config(vllm_config), torch.device("cuda"):
         moe = MiniMaxM3MoE(
             config,
@@ -157,16 +197,19 @@ def test_mega_moe_allocates_the_shared_expert_once(dist_init, monkeypatch, fused
     assert all(param.is_cuda for param in moe.parameters())
 
 
-@pytest.mark.parametrize("fused_checkpoint", [False, True])
+@pytest.mark.parametrize(
+    ("fused_checkpoint", "num_redundant"), [(False, 0), (True, 0), (False, 2)]
+)
 @pytest.mark.parametrize("num_tokens", [1, 45, 200])
 def test_mega_moe_block_matches_the_qat_reference(
-    dist_init, num_tokens, fused_checkpoint
+    dist_init, num_tokens, fused_checkpoint, num_redundant
 ):
     """A MiniMax-M3.1 MoE block on MegaMoE fuses its MXFP8 shared expert and,
     loaded from a compressed-tensors checkpoint, reproduces the QAT recipe:
     per-token FC1 input scales and the fixed FC2 input scale on the unweighted
     SwiGLU output. Routing weights scale the BF16 expert outputs in combine.
-    Per-expert and Transformers v5 fused (RL weight sync) experts load alike."""
+    Per-expert and Transformers v5 fused (RL weight sync) experts load alike,
+    and every EPLB replica of a logical expert gets its weights."""
     from vllm.third_party.deep_gemm.utils import (
         cast_back_from_fp8,
         per_token_cast_to_fp8,
@@ -177,7 +220,7 @@ def test_mega_moe_block_matches_the_qat_reference(
     )
 
     torch.manual_seed(0)
-    moe, config = _mega_moe_block()
+    moe, config = _mega_moe_block(num_redundant=num_redundant)
     assert moe.experts.has_fused_shared_experts and moe.shared_experts is None
     num_experts, top_k = config.num_local_experts, config.num_experts_per_tok
     hidden_size, intermediate_size = config.hidden_size, config.intermediate_size
@@ -232,6 +275,11 @@ def test_mega_moe_block_matches_the_qat_reference(
     if fused_checkpoint:
         checkpoint = _fuse_experts(checkpoint, prefix, num_experts)
     _load_checkpoint(moe, checkpoint)
+    # A replica holds its logical expert's bytes (physical p is p % logical).
+    assert moe.experts.num_experts == num_experts + num_redundant
+    for p in range(num_experts, num_experts + num_redundant):
+        for param in (moe.experts.w13_weight, moe.experts.w2_weight_scale):
+            assert torch.equal(param[p], param[p % num_experts])
 
     # Rows span six decades, which one tensor-wide input scale cannot cover.
     x = (
