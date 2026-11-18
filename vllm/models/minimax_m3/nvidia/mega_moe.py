@@ -188,8 +188,14 @@ class MiniMaxM3MegaMoEExperts(DeepGemmMegaMoEExperts):
         shared_experts: nn.Module | None = None,
     ) -> torch.Tensor:
         """Route this rank's tokens with the sigmoid router (top-k by the
-        bias-corrected score, renormalized and scaled) and run the experts."""
-        router_logits, _ = gate(hidden_states)
+        bias-corrected score, renormalized and scaled) and run the experts.
+
+        Staging the hidden states needs no routing, so with
+        VLLM_MEGAMOE_STAGING_OVERLAP=1 it runs on the aux stream beside the
+        router GEMM.
+        """
+        with self.staging_hidden_states(hidden_states) as staged:
+            router_logits, _ = gate(hidden_states)
         topk_weights, topk_ids = fused_topk_bias(
             hidden_states=hidden_states,
             gating_output=router_logits,
@@ -200,5 +206,9 @@ class MiniMaxM3MegaMoEExperts(DeepGemmMegaMoEExperts):
             routed_scaling_factor=routed_scaling_factor,
         )
         return self(
-            hidden_states, topk_weights, topk_ids, shared_experts=shared_experts
+            hidden_states,
+            topk_weights,
+            topk_ids,
+            shared_experts=shared_experts,
+            hidden_states_staged=staged,
         )

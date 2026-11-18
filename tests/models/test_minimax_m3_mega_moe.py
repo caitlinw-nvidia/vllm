@@ -197,19 +197,9 @@ def test_mega_moe_allocates_the_shared_expert_once(dist_init, monkeypatch, fused
     assert all(param.is_cuda for param in moe.parameters())
 
 
-@pytest.mark.parametrize(
-    ("fused_checkpoint", "num_redundant"), [(False, 0), (True, 0), (False, 2)]
-)
-@pytest.mark.parametrize("num_tokens", [1, 45, 200])
-def test_mega_moe_block_matches_the_qat_reference(
-    dist_init, num_tokens, fused_checkpoint, num_redundant
-):
-    """A MiniMax-M3.1 MoE block on MegaMoE fuses its MXFP8 shared expert and,
-    loaded from a compressed-tensors checkpoint, reproduces the QAT recipe:
-    per-token FC1 input scales and the fixed FC2 input scale on the unweighted
-    SwiGLU output. Routing weights scale the BF16 expert outputs in combine.
-    Per-expert and Transformers v5 fused (RL weight sync) experts load alike,
-    and every EPLB replica of a logical expert gets its weights."""
+def _load_random_checkpoint(moe, config, fused_checkpoint: bool = False):
+    """Load random NVFP4 routed experts and an MXFP8 shared expert into `moe`
+    from a compressed-tensors checkpoint; return their dequantized weights."""
     from vllm.third_party.deep_gemm.utils import (
         cast_back_from_fp8,
         per_token_cast_to_fp8,
@@ -219,12 +209,8 @@ def test_mega_moe_block_matches_the_qat_reference(
         per_token_cast_to_nvfp4,
     )
 
-    torch.manual_seed(0)
-    moe, config = _mega_moe_block(num_redundant=num_redundant)
-    assert moe.experts.has_fused_shared_experts and moe.shared_experts is None
-    num_experts, top_k = config.num_local_experts, config.num_experts_per_tok
+    num_experts = config.num_local_experts
     hidden_size, intermediate_size = config.hidden_size, config.intermediate_size
-    clamp, alpha, beta = config.swiglu_limit, config.swiglu_alpha, 1.0
 
     def nvfp4(n, k):
         weight = torch.randn(n, k, device="cuda") * k**-0.5
@@ -275,6 +261,39 @@ def test_mega_moe_block_matches_the_qat_reference(
     if fused_checkpoint:
         checkpoint = _fuse_experts(checkpoint, prefix, num_experts)
     _load_checkpoint(moe, checkpoint)
+    return ref_w13, ref_w2, shared_ref
+
+
+@pytest.mark.parametrize(
+    ("fused_checkpoint", "num_redundant"), [(False, 0), (True, 0), (False, 2)]
+)
+@pytest.mark.parametrize("num_tokens", [1, 45, 200])
+def test_mega_moe_block_matches_the_qat_reference(
+    dist_init, num_tokens, fused_checkpoint, num_redundant
+):
+    """A MiniMax-M3.1 MoE block on MegaMoE fuses its MXFP8 shared expert and,
+    loaded from a compressed-tensors checkpoint, reproduces the QAT recipe:
+    per-token FC1 input scales and the fixed FC2 input scale on the unweighted
+    SwiGLU output. Routing weights scale the BF16 expert outputs in combine.
+    Per-expert and Transformers v5 fused (RL weight sync) experts load alike,
+    and every EPLB replica of a logical expert gets its weights."""
+    from vllm.third_party.deep_gemm.utils import (
+        cast_back_from_fp8,
+        per_token_cast_to_fp8,
+    )
+    from vllm.third_party.deep_gemm.utils.nvfp4 import (
+        cast_back_from_nvfp4,
+        per_token_cast_to_nvfp4,
+    )
+
+    torch.manual_seed(0)
+    moe, config = _mega_moe_block(num_redundant=num_redundant)
+    assert moe.experts.has_fused_shared_experts and moe.shared_experts is None
+    num_experts, top_k = config.num_local_experts, config.num_experts_per_tok
+    hidden_size = config.hidden_size
+    clamp, alpha, beta = config.swiglu_limit, config.swiglu_alpha, 1.0
+
+    ref_w13, ref_w2, shared_ref = _load_random_checkpoint(moe, config, fused_checkpoint)
     # A replica holds its logical expert's bytes (physical p is p % logical).
     assert moe.experts.num_experts == num_experts + num_redundant
     for p in range(num_experts, num_experts + num_redundant):
@@ -327,3 +346,50 @@ def test_mega_moe_block_matches_the_qat_reference(
     # Per row: a missing per-token scale would only show in the small rows.
     row_error = (out.float() - ref).norm(dim=-1) / ref.norm(dim=-1)
     assert row_error.max() < 0.02, row_error
+
+
+def _route_and_forward(moe, x: torch.Tensor) -> torch.Tensor:
+    return moe.experts.route_and_forward(
+        x,
+        moe.gate,
+        moe.e_score_correction_bias.data,
+        moe.routed_scaling_factor,
+        shared_experts=moe.shared_experts,
+    )
+
+
+@pytest.mark.parametrize("num_tokens", [1, 45, 200])
+def test_mega_moe_staging_overlap_changes_no_output_byte(
+    dist_init, monkeypatch, num_tokens
+):
+    """VLLM_MEGAMOE_STAGING_OVERLAP=1 stages the hidden states on the aux
+    stream beside MiniMax-M3's router GEMM; the block output is unchanged."""
+    from vllm.model_executor.layers.fused_moe import prepare_megamoe as pm
+
+    torch.manual_seed(0)
+    moe, config = _mega_moe_block()
+    _load_random_checkpoint(moe, config)
+    moe.gate.weight.data.normal_()
+    moe.e_score_correction_bias.data.normal_(std=0.1)
+    x = (
+        torch.randn(num_tokens, config.hidden_size, device="cuda")
+        * torch.logspace(-2, 1, num_tokens, device="cuda")[:, None]
+    ).to(torch.bfloat16)
+
+    def run(overlap: bool) -> torch.Tensor:
+        pm.megamoe_staging_overlap_enabled.cache_clear()
+        if overlap:
+            monkeypatch.setenv("VLLM_MEGAMOE_STAGING_OVERLAP", "1")
+        else:
+            monkeypatch.delenv("VLLM_MEGAMOE_STAGING_OVERLAP", raising=False)
+        try:
+            out = _route_and_forward(moe, x)
+            torch.accelerator.synchronize()
+            return out
+        finally:
+            pm.megamoe_staging_overlap_enabled.cache_clear()
+
+    ref = run(overlap=False)
+    out = run(overlap=True)
+    assert torch.isfinite(ref).all()
+    assert torch.equal(out, ref)
