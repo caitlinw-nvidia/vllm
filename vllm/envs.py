@@ -264,6 +264,7 @@ if TYPE_CHECKING:
     VLLM_MOONCAKE_STORE_FAST_LOOKUP_LOG_S: float = 60.0
     VLLM_DFLASH_DRAFT_KV_TAIL: bool = False
     VLLM_MOONCAKE_STORE_HBM_POOL: bool = False
+    VLLM_MOONCAKE_STORE_SIZE_CLASS_SPLIT: bool = False
     VLLM_MOONCAKE_LOAD_RECV_THREADS: int = 1
     VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO: float = 0.9
     MOONCAKE_PREFERRED_SEGMENT: str | None = None
@@ -1968,6 +1969,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MOONCAKE_STORE_HBM_POOL": lambda: (
         os.getenv("VLLM_MOONCAKE_STORE_HBM_POOL", "0") == "1"
     ),
+    # Store each MooncakeStoreConnector object that is off a Mooncake
+    # offset-allocator size class as a size-class head and a tail, so the
+    # store reserves what it reports (mooncake_store/size_class.py).
+    "VLLM_MOONCAKE_STORE_SIZE_CLASS_SPLIT": lambda: (
+        os.getenv("VLLM_MOONCAKE_STORE_SIZE_CLASS_SPLIT", "0").lower() in ("1", "true")
+    ),
     # Number of parallel KV-load receive threads per worker rank. Lets the
     # per-request control overhead (Python prep + master key lookup) of one
     # request overlap with the RDMA transfer of another, keeping the transfer
@@ -2757,6 +2764,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_DRAFT_KV_POOL_CACHE_FRACTION",
         # Changes where the Mooncake store keeps KV, not generated code.
         "VLLM_MOONCAKE_STORE_HBM_POOL",
+        "VLLM_MOONCAKE_STORE_SIZE_CLASS_SPLIT",
         # Changes how NIXL registers the KV cache, not generated code.
         "VLLM_NIXL_CHUNKED_KV_REGISTRATION",
         "LOCAL_RANK",
