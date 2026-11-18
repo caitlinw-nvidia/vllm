@@ -234,6 +234,7 @@ if TYPE_CHECKING:
     VLLM_MINIMAX_M3_DSPARK_SHARDED_MARKOV: bool = False
     VLLM_MINIMAX_M3_DSPARK_SHARDED_CONTEXT_FC: bool = False
     VLLM_MINIMAX_M3_DSPARK_NORM_MXFP8: bool = False
+    VLLM_MINIMAX_M3_MSA_MXFP8_OUTPUT: bool = False
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
@@ -1840,6 +1841,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MINIMAX_M3_DSPARK_NORM_MXFP8": lambda: (
         os.getenv("VLLM_MINIMAX_M3_DSPARK_NORM_MXFP8", "0").strip().lower()
         in ("1", "true")
+    ),
+    # MiniMax-M3 only: the MSA Q8KV4 attention kernels write o_proj's MXFP8
+    # input themselves, in place of the BF16 output and o_proj's own quantize
+    # kernel. Needs MSA kernels with the optional MXFP8 output.
+    "VLLM_MINIMAX_M3_MSA_MXFP8_OUTPUT": lambda: (
+        os.getenv("VLLM_MINIMAX_M3_MSA_MXFP8_OUTPUT", "0") == "1"
     ),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
     # reduce-scatter using the SM100 BF16/MXFP8 GEMM-RS kernel (Kimi-K3
