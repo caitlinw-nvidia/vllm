@@ -248,6 +248,7 @@ if TYPE_CHECKING:
     VLLM_DISABLE_REQUEST_ID_RANDOMIZATION: bool = False
     VLLM_NIXL_SIDE_CHANNEL_HOST: str = "localhost"
     VLLM_NIXL_SIDE_CHANNEL_PORT: int = 5600
+    VLLM_NIXL_CHUNKED_KV_REGISTRATION: bool = True
     VLLM_P2P_SIDE_CHANNEL_HOST: str = "localhost"
     VLLM_P2P_SIDE_CHANNEL_PORT: int = 5710
     VLLM_P2P_MAX_PEERS: int = 128
@@ -1876,6 +1877,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NIXL_SIDE_CHANNEL_PORT": lambda: int(
         os.getenv("VLLM_NIXL_SIDE_CHANNEL_PORT", "5600")
     ),
+    # Register NIXL device KV storages of 4 GiB or more in pieces a dma-buf MR
+    # cannot wrap (RDMA stacks without linux 15fe76e23615), and then turn off
+    # UCX's registration cache unless it is set. "0" registers each storage
+    # whole, as before.
+    "VLLM_NIXL_CHUNKED_KV_REGISTRATION": lambda: (
+        os.getenv("VLLM_NIXL_CHUNKED_KV_REGISTRATION", "1").strip().lower()
+        not in ("0", "n", "no", "off", "false")
+    ),
     # Address the P2P KV-offload control socket binds to. Defaults to
     # ``localhost`` (loopback only); must be set to the node IP for
     # cross-host P2P so remote peers can reach the socket.
@@ -2748,6 +2757,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_DRAFT_KV_POOL_CACHE_FRACTION",
         # Changes where the Mooncake store keeps KV, not generated code.
         "VLLM_MOONCAKE_STORE_HBM_POOL",
+        # Changes how NIXL registers the KV cache, not generated code.
+        "VLLM_NIXL_CHUNKED_KV_REGISTRATION",
         "LOCAL_RANK",
         "CUDA_VISIBLE_DEVICES",
         "NO_COLOR",

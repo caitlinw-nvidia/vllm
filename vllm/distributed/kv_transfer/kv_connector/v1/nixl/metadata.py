@@ -58,8 +58,11 @@ HB_NOTIF_PREFIX = "HB:"
 #      region_members and the cache group of each layer
 #  17: Export remote_blocks_expiry_time for P blocks too, plus
 #      remote_lease_extension; the consumer gates every remote read on it
+#  18: Add kv_registration_cuts to NixlAgentMetadata: device KV storages may
+#      be registered in pieces, and a peer splits its descriptor runs for them
+#      at those addresses
 #
-NIXL_CONNECTOR_VERSION: int = 17
+NIXL_CONNECTOR_VERSION: int = 18
 
 
 @dataclass(slots=True)
@@ -90,6 +93,9 @@ class NixlAgentMetadata:
     layer_group_ids: dict[str, int] = field(default_factory=dict)
     # Packed member -> (byte offset in its region's block, bytes per page).
     packed_member_layouts: dict[str, tuple[int, int]] = field(default_factory=dict)
+    # Addresses where device KV storages are cut into separately registered
+    # pieces, sorted; descriptor runs are split there (nixl/registration.py).
+    kv_registration_cuts: list[int] = field(default_factory=list)
 
 
 @dataclass

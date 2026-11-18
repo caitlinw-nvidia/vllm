@@ -2,11 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """NIXL regions and descriptors with a drafter KV pool (`VLLM_DRAFT_KV_POOL`):
 each region carries its pool's block count, descriptors address the pool's
-own rows, and a peer without the pool pairs region by layer."""
+own rows, a peer without the pool pairs region by layer, and the chunked
+registration's cuts (`VLLM_NIXL_CHUNKED_KV_REGISTRATION`) keep every
+descriptor run whole at the decode and prefill pools' real sizes."""
 
 from unittest.mock import MagicMock, patch
 
 import msgspec
+import numpy as np
 import pytest
 import torch
 
@@ -21,6 +24,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.push_worker import (
     NixlPushConnectorWorker,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.registration import (
+    KV_REGISTRATION_MAX_WHOLE_BYTES,
+    RegionRun,
+    check_registration_pieces,
+    plan_registration_pieces,
+    split_strided_descs,
 )
 from vllm.v1.core import kv_cache_planning as planning
 from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
@@ -282,3 +292,65 @@ def test_planning_accepts_nixl_with_the_pool(monkeypatch):
     )
     groups = planning.get_global_kv_cache_groups(config, [_layers()])
     assert groups[-1].pool_id == 1
+
+
+# ---- Chunked registration (dma-buf MRs under 4 GiB) at the real sizes ----
+
+TARGET_ROW = 60 * 73_728 + 60 * 9_216  # 4,976,640 B
+DRAFT_ROW = 5 * 131_072  # 655,360 B
+
+
+def _runs(base, shared_blocks, pool_blocks, pool: bool):
+    runs = []
+    offset = 0
+    for page, count in ((73_728, 60), (9_216, 60)):
+        for _ in range(count):
+            runs.append(RegionRun(base + offset, page, TARGET_ROW, shared_blocks))
+            offset += page
+    if pool:
+        pool_base = base + shared_blocks * TARGET_ROW
+        runs += [
+            RegionRun(pool_base + i * 131_072, 131_072, DRAFT_ROW, pool_blocks)
+            for i in range(5)
+        ]
+        end = pool_base + pool_blocks * DRAFT_ROW
+    else:
+        runs += [
+            RegionRun(base + i * 131_072, 131_072, TARGET_ROW, shared_blocks)
+            for i in range(5)
+        ]
+        end = base + shared_blocks * TARGET_ROW
+    return runs, end
+
+
+@pytest.mark.parametrize(
+    "shared_blocks,pool_blocks",
+    [(25_982, 2_993), (8_194, 2_313), (8_189, 27_745), (26_376, None)],
+    ids=["decode", "prefill", "prefill-default-size", "decode-one-pool"],
+)
+def test_registration_pieces_keep_descriptors_whole(shared_blocks, pool_blocks):
+    base = 0x7F00_0000_0000 + 0x1234_5000  # an unaligned dma-buf base
+    runs, end = _runs(base, shared_blocks, pool_blocks, pool_blocks is not None)
+    pieces = plan_registration_pieces(base, end, runs)
+    check_registration_pieces(base, end, pieces, runs)
+    assert all(hi - lo <= KV_REGISTRATION_MAX_WHOLE_BYTES for lo, hi in pieces)
+    cuts = [lo for lo, _ in pieces[1:]]
+    descs = np.array(
+        [[r.base, r.block_len, 0, r.stride, r.num_blocks] for r in runs],
+        dtype=np.uint64,
+    )
+    split = split_strided_descs(descs, cuts)
+    # The same blocks in the same flat order, each run inside one piece.
+    assert int(split[:, 4].sum()) == int(descs[:, 4].sum())
+    starts = np.searchsorted(np.array([lo for lo, _ in pieces]), split[:, 0], "right")
+    last = split[:, 0] + (split[:, 4] - 1) * split[:, 3] + split[:, 1]
+    ends = np.searchsorted(np.array([lo for lo, _ in pieces]), last - 1, "right")
+    assert (starts == ends).all()
+    if pool_blocks is not None:
+        # The drafter's pool is cut on its own rows, never inside a row.
+        pool_base = base + shared_blocks * TARGET_ROW
+        for cut in cuts:
+            if cut > pool_base:
+                assert (cut - pool_base) % DRAFT_ROW == 0
+            else:
+                assert (cut - base) % TARGET_ROW == 0
