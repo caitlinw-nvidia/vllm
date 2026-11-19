@@ -365,6 +365,7 @@ if TYPE_CHECKING:
     VLLM_MEGAMOE_NVFP4_ROW_STAGING: bool = False
     VLLM_MEGAMOE_STAGING_OVERLAP: bool = False
     VLLM_MEGAMOE_FUSED_ROUTING: bool = False
+    VLLM_MEGAMOE_DP_PAD: bool = False
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES: int = 0
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
@@ -2530,6 +2531,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MEGAMOE_FUSED_ROUTING": lambda: (
         os.getenv("VLLM_MEGAMOE_FUSED_ROUTING", "0").strip().lower() in ("1", "true")
     ),
+    # NVFP4 DeepGEMM MegaMoE under DP: pad each rank's tokens to the DP
+    # maximum so every rank runs the same BLOCK_M (padded rows are not routed).
+    "VLLM_MEGAMOE_DP_PAD": lambda: bool(int(os.getenv("VLLM_MEGAMOE_DP_PAD", "0"))),
     # Size cap for the lm_head skinny-GEMM (wvSplitK) weight guard: weights
     # larger than this skip the skinny path at 1 < n <= 5 (see
     # vllm.model_executor.layers.utils.lmhead_skinny_guard_permits).

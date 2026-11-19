@@ -947,6 +947,33 @@ class DeepGemmMegaMoEExperts(nn.Module):
         torch.distributed.barrier(group=ep_group.cpu_group)
         self._synchronized_ep_groups.add(key)
 
+    def _dp_padded_num_tokens(self, num_tokens: int) -> int:
+        """The token count to run under VLLM_MEGAMOE_DP_PAD: the most tokens
+        of any DP rank this step (at most the symmetric buffer's), else
+        `num_tokens`.
+
+        The NVFP4 kernel sizes BLOCK_M from this rank's tokens, but its experts
+        also receive the other ranks' tokens: a light rank (a short chunk or a
+        dummy step beside a long prefill) would run them at a small BLOCK_M and
+        the whole layer would wait on it.
+        """
+        if not envs.VLLM_MEGAMOE_DP_PAD or not is_forward_context_available():
+            return num_tokens
+        dp_metadata = get_forward_context().dp_metadata
+        if dp_metadata is None:
+            return num_tokens
+        target = min(
+            int(dp_metadata.num_tokens_across_dp_cpu.max()), self.max_num_tokens
+        )
+        if target > num_tokens:
+            logger.info_once(
+                "MegaMoE pads this rank's %d tokens to the DP maximum %d "
+                "(VLLM_MEGAMOE_DP_PAD=1; padded rows are not routed).",
+                num_tokens,
+                target,
+            )
+        return max(num_tokens, target)
+
     def _mean_num_tokens(self, num_tokens: int) -> int:
         """Mean tokens per EP rank of this step, the same on every rank.
 
@@ -1134,6 +1161,26 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
         deep_gemm = _import_deep_gemm()
         fmt = self.weight_format
+        # VLLM_MEGAMOE_DP_PAD: run the DP maximum's token count so every rank
+        # picks the same BLOCK_M; the padded rows are not routed.
+        output_tokens = num_tokens
+        if fmt.uses_nvfp4_api and routing is None and not hidden_states_staged:
+            num_tokens = self._dp_padded_num_tokens(num_tokens)
+        if num_tokens > output_tokens:
+            pad = num_tokens - output_tokens
+            assert topk_weights is not None and topk_ids is not None
+            hidden_states = torch.cat(
+                [hidden_states, hidden_states.new_zeros(pad, hidden_states.shape[1])]
+            )
+            topk_weights = torch.cat(
+                [topk_weights, topk_weights.new_zeros(pad, topk_weights.shape[1])]
+            )
+            topk_ids = torch.cat([topk_ids, topk_ids.new_zeros(pad, topk_ids.shape[1])])
+            pad_mask = torch.ones(
+                num_tokens, dtype=torch.bool, device=hidden_states.device
+            )
+            pad_mask[:output_tokens] = False if is_padding is None else is_padding
+            is_padding = pad_mask
         symm_buffer = self.get_symm_buffer()
         kwargs = dict(self._kernel_kwargs)
         block_m_num_tokens = num_tokens
@@ -1261,6 +1308,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
             fast_math=self.fast_math,
             **kwargs,
         )
+        if num_tokens > output_tokens:
+            y, hidden_states = y[:output_tokens], hidden_states[:output_tokens]
         if shared_experts is not None:
             y += shared_experts(hidden_states)
         return y

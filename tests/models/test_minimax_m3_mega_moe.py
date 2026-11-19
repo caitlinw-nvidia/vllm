@@ -566,3 +566,35 @@ def test_mega_moe_router_top_k_falls_back_when_the_pdl_op_cannot_build(
         ) == ("weights", "ids")
     assert builds == [1]
     assert len(stock) == 2 and stock[0]["gating_output"] is logits
+
+
+@pytest.mark.parametrize("num_tokens", [1, 45])
+def test_mega_moe_dp_pad_changes_no_output_byte(dist_init, monkeypatch, num_tokens):
+    """VLLM_MEGAMOE_DP_PAD=1 runs the experts at the DP maximum's token count,
+    with the padded rows unrouted; the rows of this rank are unchanged."""
+    from vllm.forward_context import ForwardContext, override_forward_context
+
+    torch.manual_seed(0)
+    moe, config = _mega_moe_block()
+    _load_random_checkpoint(moe, config)
+    num_experts, top_k = config.num_local_experts, config.num_experts_per_tok
+    x = torch.randn(num_tokens, config.hidden_size, device="cuda").to(torch.bfloat16)
+    scores = torch.randn(num_tokens, num_experts, device="cuda").sigmoid()
+    topk_weights, topk_ids = scores.topk(top_k, dim=-1)
+    ref = moe.experts(x, topk_weights, topk_ids)
+
+    context = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={},
+        slot_mapping={},
+        dp_metadata=SimpleNamespace(
+            num_tokens_across_dp_cpu=torch.tensor([num_tokens, num_tokens + 77])
+        ),
+    )
+    monkeypatch.setenv("VLLM_MEGAMOE_DP_PAD", "1")
+    assert moe.experts._dp_padded_num_tokens(num_tokens) == num_tokens  # no context
+    with override_forward_context(context):
+        assert moe.experts._dp_padded_num_tokens(num_tokens) == num_tokens + 77
+        out = moe.experts(x, topk_weights, topk_ids)
+    assert out.shape == ref.shape
+    assert torch.equal(out, ref)
