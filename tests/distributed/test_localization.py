@@ -85,9 +85,13 @@ def test_partition_counts_remainder_and_pool_device(cuda_locality):
     assert str(result) == repr(result) == "LocalizedResources()"
     # Unequal partitions must retain their actual counts, excluding remainder SMs.
     assert result.split_sm_counts == [60, 68]
-    assert result.sm_per_resource == [60, 68, 12]
-    assert result.aux_stream is not None
+    # The remainder context is created only when a backend asks for it.
+    assert result.sm_per_resource == [60, 68]
+    assert green.GreenContext.call_count == 2
     assert result.aux_stream.partition is state.remainder
+    assert result.sm_per_resource == [60, 68, 12]
+    assert result.aux_stream is result.streams[2]
+    assert green.GreenContext.call_count == 3
     pools = [pool for pool in result.pools[:2] if pool is not None]
     assert [pool.device for pool in pools] == [1, 1]
     assert [pool.allocator for pool in pools] == [(0, 1), (1, 1)]
@@ -131,10 +135,9 @@ def test_no_remainder_uses_full_device_aux_stream(cuda_locality, monkeypatch, ba
 
     assert result is not None
     assert result.split_sm_counts == [70, 70]
+    assert result.aux_stream.device == 1
     assert result.contexts[-1] is None
     assert result.pools[-1] is None
-    assert result.aux_stream is not None
-    assert result.aux_stream.device == 1
     assert result.sm_per_resource[-1] == 140
 
 
@@ -155,6 +158,16 @@ def test_remainder_creation_failure_preserves_compute_domains(cuda_locality):
     assert result.aux_stream is not None
     assert result.aux_stream.device == 0
     assert result.contexts[-1] is None
+
+
+def test_split_streams_do_not_create_remainder_context(cuda_locality):
+    resource, green, state = cuda_locality
+    result = localization.maybe_init_localized_resources(SimpleNamespace(index=0))
+
+    assert result is not None
+    assert len(result.split_streams) == 2
+    assert result.num_resources == 2
+    assert green.GreenContext.call_count == 2
 
 
 @pytest.mark.parametrize("missing", ["torch", "flashinfer"])
@@ -192,6 +205,42 @@ def test_unsupported_stack_disables_localization(monkeypatch, missing):
     assert localization.maybe_init_localized_resources(SimpleNamespace(index=0)) is None
     assert green.SMPartition.from_device.call_count == 0
     assert localization.get_localized_resources(0) is None
+
+
+def _fail_import(monkeypatch):
+    cuda = localization.torch.cuda
+    monkeypatch.delattr(cuda, "LocalizedAllocator", raising=False)
+
+
+@pytest.mark.parametrize("failure", ["api", "unsupported", "one_domain", "pool"])
+def test_requested_init_failure_falls_back(cuda_locality, monkeypatch, failure):
+    """A requested but unavailable localization logs why and returns None, so
+    the caller runs the ordinary full-width MoE path, as on main."""
+    resource, green, state = cuda_locality
+    if failure == "api":
+        _fail_import(monkeypatch)
+    elif failure == "unsupported":
+        green.is_localization_supported = lambda device: False
+    elif failure == "one_domain":
+        green.get_num_locality_domains = lambda device: 1
+    else:
+
+        def no_pool(*, allocator):
+            raise RuntimeError("pool creation failed")
+
+        monkeypatch.setattr(localization.torch.cuda, "MemPool", no_pool)
+
+    assert localization.maybe_init_localized_resources(SimpleNamespace(index=0)) is None
+    assert localization._LOCALIZED_RESOURCES == {}
+
+
+def test_disabled_never_touches_torch_api(cuda_locality, monkeypatch):
+    resource, green, state = cuda_locality
+    monkeypatch.setattr(localization.envs, "VLLM_USE_LOCALITY_DOMAINS", False)
+    _fail_import(monkeypatch)
+
+    assert localization.maybe_init_localized_resources(SimpleNamespace(index=0)) is None
+    assert resource.split.call_count == 0
 
 
 def test_supported_stack_reports_no_reason(monkeypatch):

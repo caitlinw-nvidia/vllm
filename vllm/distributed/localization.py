@@ -31,7 +31,9 @@ class LocalizedResources:
     """Shared resources with aligned context, stream, pool, and SM-count lists.
 
     The first `num_split` entries are compute domains. Remaining entries are
-    auxiliary resources, which have no memory pool.
+    auxiliary resources, which have no memory pool. The auxiliary memset stream
+    is created on first use of `aux_stream`, so a backend that never passes a
+    memset stream creates no remainder context.
     """
 
     num_split: int = field(repr=False)
@@ -40,6 +42,9 @@ class LocalizedResources:
     streams: list[torch.cuda.Stream] = field(repr=False)
     pools: list[Any | None] = field(repr=False)  # None where no allocator is needed
     sm_per_resource: list[int] = field(default_factory=list, repr=False)
+    # SMs left over by the compute split; None when the domains use the device.
+    remainder: Any = field(default=None, repr=False)
+    device_index: int | None = field(default=None, repr=False)
 
     @property
     def num_resources(self) -> int:
@@ -51,13 +56,11 @@ class LocalizedResources:
         return self.streams[: self.num_split]
 
     @property
-    def aux_stream(self) -> torch.cuda.Stream | None:
-        """The auxiliary stream, if present."""
-        return (
-            self.streams[self.num_split]
-            if self.num_resources > self.num_split
-            else None
-        )
+    def aux_stream(self) -> torch.cuda.Stream:
+        """The auxiliary memset stream, created on first use."""
+        if self.num_resources == self.num_split:
+            _append_aux_resource(self)
+        return self.streams[self.num_split]
 
     @property
     def split_sm_counts(self) -> list[int]:
@@ -118,6 +121,25 @@ def _reserved_remainder_stream(remainder):
             f"remainder unavailable ({type(e).__name__}: {str(e)[:60]})",
             0,
         )
+
+
+def _append_aux_resource(res: LocalizedResources) -> None:
+    """Add the memset stream on the remainder SMs, else on the full device."""
+    aux_stream, aux_ctx, memset_reason, aux_sms = _reserved_remainder_stream(
+        res.remainder
+    )
+    if aux_stream is None:
+        aux_stream = torch.cuda.Stream(device=res.device_index)
+        aux_ctx = None
+        memset_reason = f"full-device memset stream ({memset_reason})"
+        aux_sms = torch.cuda.get_device_properties(
+            res.device_index
+        ).multi_processor_count
+    logger.info("[locality domains] output-memset stream: %s", memset_reason)
+    res.contexts.append(aux_ctx)
+    res.streams.append(aux_stream)
+    res.pools.append(None)
+    res.sm_per_resource.append(aux_sms)
 
 
 def localized_moe_unsupported_reason() -> str | None:
@@ -225,27 +247,11 @@ def maybe_init_localized_resources(
                 )
                 for i in range(num_domains)
             ]
-        total_sm = torch.cuda.get_device_properties(idx).multi_processor_count
         sm_per_resource = [context.sm_count for context in contexts]
         logger.info(
             "[locality domains] using %s compute partitions",
             "backfilled" if backfill else "node-local",
         )
-
-        # Use remainder SMs for memset, falling back to a full-device stream.
-        aux_stream, aux_ctx, memset_reason, aux_sms = _reserved_remainder_stream(
-            remainder
-        )
-        if aux_stream is None:
-            aux_stream = torch.cuda.Stream(device=idx)
-            aux_ctx = None
-            memset_reason = f"full-device memset stream ({memset_reason})"
-            aux_sms = total_sm
-        logger.info("[locality domains] output-memset stream: %s", memset_reason)
-        contexts.append(aux_ctx)
-        streams.append(aux_stream)
-        pools.append(None)
-        sm_per_resource.append(aux_sms)
 
         res = LocalizedResources(
             num_split=num_domains,
@@ -253,6 +259,8 @@ def maybe_init_localized_resources(
             streams=streams,
             pools=pools,
             sm_per_resource=sm_per_resource,
+            remainder=remainder,
+            device_index=idx,
         )
     except Exception as e:  # noqa: BLE001 - never break startup over this
         logger.warning(
