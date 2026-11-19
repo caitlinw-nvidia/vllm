@@ -241,6 +241,52 @@ def _supports_qkv_fused_epilogue(attn: "MiniMaxM3SparseAttention") -> bool:
     )
 
 
+def _use_dep_fused_input_norm(
+    vllm_config: VllmConfig,
+    config: PreTrainedConfig,
+    is_mtp_block: bool,
+    is_sparse_attention_layer: bool,
+    qkv_proj: nn.Module,
+) -> bool:
+    """Whether the pre-attention residual add + norm + MXFP8 quantize of a TP=1
+    layer runs as one kernel (ops/dep_fused_norm.py).
+
+    VLLM_MINIMAX_M3_DEP_FUSED_NORM=1 turns it on and =0 off; unset, it is on with the
+    MegaMoE backend on SM107, where it was validated. The kernel is JIT-built
+    with nvcc here; where that fails (no CUDA toolkit in the image, say) the
+    layer keeps the stock norm and one warning says why.
+    """
+    if (
+        is_mtp_block
+        or not is_sparse_attention_layer
+        or get_tensor_model_parallel_world_size() != 1
+        or vllm_config.parallel_config.pipeline_parallel_size != 1
+        or vllm_config.model_config.dtype != torch.bfloat16
+        or not current_platform.is_device_capability_family(100)
+        or not _consumes_mxfp8_128x4(qkv_proj)
+    ):
+        return False
+    from vllm.models.minimax_m3.nvidia.ops import dep_fused_norm
+
+    default = (
+        vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+        and current_platform.is_device_capability((10, 7))
+    )
+    value = envs.VLLM_MINIMAX_M3_DEP_FUSED_NORM
+    if not (
+        (default if value is None else value)
+        and config.hidden_size == dep_fused_norm.HIDDEN_SIZE
+    ):
+        return False
+    try:
+        dep_fused_norm.build()
+    except Exception as e:  # noqa: BLE001 - any failed build keeps the stock norm
+        # E.g. an image without nvcc or the CUDA toolkit headers.
+        logger.warning_once("MiniMax-M3 fused input norm is unavailable: %s", e)
+        return False
+    return True
+
+
 def _sparse_attention_layer_ids(config: PreTrainedConfig) -> set[int]:
     """Layer ids whose attention runs the extra sparse "index" branch."""
     return {i for i, t in enumerate(config.layer_types) if t == "minimax_m3_sparse"}
@@ -1358,6 +1404,10 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
 
 
 class MiniMaxM3DecoderLayer(nn.Module):
+    # The fused TP-1 input norm (_use_dep_fused_input_norm); off unless
+    # __init__ turns it on.
+    dep_fused_input_norm = False
+
     def __init__(
         self,
         *,
@@ -1463,6 +1513,16 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.post_attention_layernorm = MiniMAXGemmaRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
+        # TP=1: residual add + input norm + qkv_proj's MXFP8 quantize in one
+        # kernel. At TP 1 the deferred FFN all-reduce is a no-op, so this is the
+        # add + norm the fused all-reduce norm runs, plus the quantize.
+        self.dep_fused_input_norm = _use_dep_fused_input_norm(
+            vllm_config,
+            config,
+            is_mtp_block,
+            is_sparse_attention_layer,
+            self.self_attn.qkv_proj,
+        )
 
     def forward(
         self,
@@ -1491,6 +1551,35 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 self.input_layernorm.variance_epsilon,
             )
         if (
+            self.dep_fused_input_norm
+            and residual is not None
+            # Checked per call, as below: a LoRA wrapper installed after
+            # construction may take BF16 input.
+            and _consumes_mxfp8_128x4(self.self_attn.qkv_proj)
+        ):
+            from vllm.models.minimax_m3.nvidia.ops import dep_fused_norm
+
+            num_tokens, hidden = hidden_states.shape
+            q, sf = dep_fused_norm.mxfp8_buffers(
+                num_tokens, hidden, hidden_states.device
+            )
+            dep_fused_norm.norm_quant(
+                f"L{self.layer_id}.pre",
+                hidden_states,
+                residual,
+                self.input_layernorm.weight,
+                self.input_layernorm.variance_epsilon,
+                mx=(q, sf),
+                pre=1,
+            )
+            hidden_states = QuantizedActivation(
+                data=q,
+                scale=sf,
+                orig_dtype=hidden_states.dtype,
+                orig_shape=q.shape,
+                quant_key=kMxfp8Dynamic,
+            )
+        elif (
             self.fuse_input_allreduce
             and residual is not None
             and not self.input_norm_mxfp8_at_tp1

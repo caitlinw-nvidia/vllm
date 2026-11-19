@@ -252,6 +252,7 @@ if TYPE_CHECKING:
     VLLM_MINIMAX_M3_DEP_TOPK_PDL: bool = True
     VLLM_MINIMAX_M3_Q8KV4_PREFILL_CHUNK_TOKENS: int = 0
     VLLM_MINIMAX_M3_INDEXER_SCORE_BUFFER_MB: int = 0
+    VLLM_MINIMAX_M3_DEP_FUSED_NORM: bool | None = None
     VLLM_MINIMAX_M3_DEP_FUSED_NORM_CHECK: bool = False
     VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR: str | None = None
     VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS: list[str] | None = None
@@ -1962,6 +1963,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 = off (a fresh buffer per plan).
     "VLLM_MINIMAX_M3_INDEXER_SCORE_BUFFER_MB": lambda: int(
         os.getenv("VLLM_MINIMAX_M3_INDEXER_SCORE_BUFFER_MB", "0").strip() or "0"
+    ),
+    # MiniMax-M3 at TP 1: residual add + input norm + qkv MXFP8 quantize in
+    # one kernel. 1 = on, 0 = off; unset: on with MegaMoE on SM107.
+    "VLLM_MINIMAX_M3_DEP_FUSED_NORM": lambda: maybe_convert_bool(
+        os.getenv("VLLM_MINIMAX_M3_DEP_FUSED_NORM")
     ),
     # Debug: compare eager MiniMax-M3 fused input norm calls with the stock
     # chain and log any byte that differs.
