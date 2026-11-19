@@ -248,6 +248,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS: bool = False
     VLLM_NVFP4_PER_TOKEN_QUANT_SKIP_ZERO_FILL: bool = False
     VLLM_MXFP8_CUBLASLT_MIN_M: int = 0
+    VLLM_MINIMAX_M3_SCORER_ONE_WAVE: bool = False
     VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR: str | None = None
     VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS: list[str] | None = None
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
@@ -1935,6 +1936,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tokens to cuBLASLt's MXFP8 GEMM (torch._scaled_mm). 0 = off.
     "VLLM_MXFP8_CUBLASLT_MIN_M": lambda: int(
         os.getenv("VLLM_MXFP8_CUBLASLT_MIN_M", "0") or "0"
+    ),
+    # MiniMax-M3 decode index scorer: at batch 1, launch one wave of CTAs
+    # instead of the fixed split of 256 (the same scores).
+    "VLLM_MINIMAX_M3_SCORER_ONE_WAVE": lambda: bool(
+        int(os.getenv("VLLM_MINIMAX_M3_SCORER_ONE_WAVE", "0"))
     ),
     # Control the cache sized used by the xgrammar compiler. The default
     # of 512 MB should be enough for roughly 1000 JSON schemas.

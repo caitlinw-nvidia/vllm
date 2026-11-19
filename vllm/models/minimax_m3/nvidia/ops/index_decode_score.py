@@ -20,6 +20,7 @@ from cutlass import Float8E4M3FN, Float16, Float32, Int32, Int64, Uint32, cute
 from cutlass.cute.nvgpu import cpasync, warp
 from quack.compile_utils import make_fake_tensor
 
+import vllm.envs as envs
 from vllm.cute_utils import (
     _TORCH_TO_CUTE_DTYPE,
     EVICT_FIRST,
@@ -27,6 +28,55 @@ from vllm.cute_utils import (
     mma_sync,
     simple_tma_copy,
 )
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+# Decode CTAs per request (split_k) of the stock launch.
+_STOCK_SPLIT_K = 256
+# CTAs per SM in a one-wave launch. Occupancy allows 5 (2 index heads) or 6
+# (1 head) of the FP8 kernel (2 x 16 KB K stages, 160 threads), but its per-SM
+# page pipeline saturates at 3: three CTAs per SM were the fastest split from
+# 300K to 600K context at both head counts (microbenchmark).
+_ONE_WAVE_CTAS_PER_SM = 3
+
+
+@cache
+def _one_wave_enabled() -> bool:
+    """VLLM_MINIMAX_M3_SCORER_ONE_WAVE=1: at decode batch 1, launch one wave of
+    CTAs (SMs x resident CTAs per SM) instead of the fixed split_k of 256, so
+    a long context's pages spread over every SM.
+
+    Bit-exact for any split: each 128-token block is scored whole by one CTA
+    (no cross-CTA reduction); only the number of CTAs per request changes.
+    The split depends on shapes only (no sync), so it is fixed per captured
+    CUDA graph.
+    """
+    return envs.VLLM_MINIMAX_M3_SCORER_ONE_WAVE
+
+
+@cache
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _decode_split_k(idx_q: torch.Tensor, batch: int, num_heads: int) -> int:
+    """split_k (CTAs per request) of this decode launch: 256, or one wave for
+    one FP8 request under VLLM_MINIMAX_M3_SCORER_ONE_WAVE=1."""
+    if not _one_wave_enabled() or batch != 1 or idx_q.dtype != torch.float8_e4m3fn:
+        return _STOCK_SPLIT_K
+    device = idx_q.device.index
+    sms = _sm_count(
+        torch.accelerator.current_device_index() if device is None else device
+    )
+    split_k = max(_STOCK_SPLIT_K, sms * _ONE_WAVE_CTAS_PER_SM)
+    logger.info_once(
+        "MiniMax-M3 decode index scorer: one wave of %d CTAs at batch 1, %d index "
+        "heads (VLLM_MINIMAX_M3_SCORER_ONE_WAVE=1).",
+        split_k,
+        num_heads,
+    )
+    return split_k
 
 
 @cute.jit
@@ -474,7 +524,7 @@ def minimax_m3_index_decode_score_cutedsl(
     dtype = _TORCH_TO_CUTE_DTYPE[idx_q.dtype]
     del max_seq_len, init_blocks, local_blocks, num_kv_heads
     score = score_out
-    split_k = 256
+    split_k = _decode_split_k(idx_q, batch, num_heads)
     kernel = IndexDecodeScoreKernel.compile(
         dtype,
         num_heads,
