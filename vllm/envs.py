@@ -265,6 +265,13 @@ if TYPE_CHECKING:
     VLLM_DFLASH_DRAFT_KV_TAIL: bool = False
     VLLM_MOONCAKE_STORE_HBM_POOL: bool = False
     VLLM_MOONCAKE_STORE_SIZE_CLASS_SPLIT: bool = False
+    VLLM_MOONCAKE_STORE_EGM_COALESCE: str = ""
+    VLLM_MOONCAKE_STORE_EGM_COALESCE_VERIFY: str = ""
+    VLLM_MOONCAKE_STORE_EGM_COALESCE_VERIFY_KEYS: str = ""
+    VLLM_MOONCAKE_STORE_EGM_STAGE_MB: str = ""
+    VLLM_MOONCAKE_STORE_EGM_STAGE_KEYS: str = ""
+    VLLM_MOONCAKE_STORE_EGM_SCATTER_CTAS: str = ""
+    VLLM_MOONCAKE_STORE_EGM_LOG_S: str = ""
     VLLM_MOONCAKE_LOAD_RECV_THREADS: int = 1
     VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO: float = 0.9
     MOONCAKE_PREFERRED_SEGMENT: str | None = None
@@ -1975,6 +1982,40 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MOONCAKE_STORE_SIZE_CLASS_SPLIT": lambda: (
         os.getenv("VLLM_MOONCAKE_STORE_SIZE_CLASS_SPLIT", "0").lower() in ("1", "true")
     ),
+    # Under Mooncake's EGM store pool, move each MooncakeStoreConnector key as
+    # one store copy through an HBM staging pool, with a GPU scatter (get) or
+    # gather (put) between the staging slot and the key's parts in the KV cache
+    # (mooncake_store/egm_coalesce.py). "get": gets only; "1"/"all": gets and
+    # puts; unset or "0": off. The EGM knobs below are read as strings and
+    # parsed by mooncake_store/egm_plan.py; unset keeps their defaults.
+    "VLLM_MOONCAKE_STORE_EGM_COALESCE": lambda: os.getenv(
+        "VLLM_MOONCAKE_STORE_EGM_COALESCE", ""
+    ),
+    # Debug: byte-compare 1 in N coalesced store calls against the per-part
+    # path (default 0: never).
+    "VLLM_MOONCAKE_STORE_EGM_COALESCE_VERIFY": lambda: os.getenv(
+        "VLLM_MOONCAKE_STORE_EGM_COALESCE_VERIFY", ""
+    ),
+    # Keys compared per verified call (default 8).
+    "VLLM_MOONCAKE_STORE_EGM_COALESCE_VERIFY_KEYS": lambda: os.getenv(
+        "VLLM_MOONCAKE_STORE_EGM_COALESCE_VERIFY_KEYS", ""
+    ),
+    # Size of the HBM staging pool in MiB (default 1024).
+    "VLLM_MOONCAKE_STORE_EGM_STAGE_MB": lambda: os.getenv(
+        "VLLM_MOONCAKE_STORE_EGM_STAGE_MB", ""
+    ),
+    # Keys per staging chunk (default 64).
+    "VLLM_MOONCAKE_STORE_EGM_STAGE_KEYS": lambda: os.getenv(
+        "VLLM_MOONCAKE_STORE_EGM_STAGE_KEYS", ""
+    ),
+    # CTAs of the scatter/gather copy kernel (default 64).
+    "VLLM_MOONCAKE_STORE_EGM_SCATTER_CTAS": lambda: os.getenv(
+        "VLLM_MOONCAKE_STORE_EGM_SCATTER_CTAS", ""
+    ),
+    # Interval in seconds of the EGM coalescing counter line (default 60).
+    "VLLM_MOONCAKE_STORE_EGM_LOG_S": lambda: os.getenv(
+        "VLLM_MOONCAKE_STORE_EGM_LOG_S", ""
+    ),
     # Number of parallel KV-load receive threads per worker rank. Lets the
     # per-request control overhead (Python prep + master key lookup) of one
     # request overlap with the RDMA transfer of another, keeping the transfer
@@ -2675,6 +2716,14 @@ def compile_factors() -> dict[str, object]:
         "VLLM_DP_MASTER_IP",
         "VLLM_DP_MASTER_PORT",
         "VLLM_NIXL_SIDE_CHANNEL_HOST",
+        # Changes how the Mooncake store moves KV, not generated code.
+        "VLLM_MOONCAKE_STORE_EGM_COALESCE",
+        "VLLM_MOONCAKE_STORE_EGM_COALESCE_VERIFY",
+        "VLLM_MOONCAKE_STORE_EGM_COALESCE_VERIFY_KEYS",
+        "VLLM_MOONCAKE_STORE_EGM_STAGE_MB",
+        "VLLM_MOONCAKE_STORE_EGM_STAGE_KEYS",
+        "VLLM_MOONCAKE_STORE_EGM_SCATTER_CTAS",
+        "VLLM_MOONCAKE_STORE_EGM_LOG_S",
         "VLLM_RANDOMIZE_DP_DUMMY_INPUTS",
         "VLLM_MODEL_REDIRECT_PATH",
         "VLLM_HOST_IP",

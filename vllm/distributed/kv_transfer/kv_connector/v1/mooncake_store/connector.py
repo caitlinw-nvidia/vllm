@@ -52,6 +52,7 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
+from . import egm_plan
 from .data import MooncakeStoreConnectorMetadata
 from .hbm_pool import AUTO, auto_hbm_pool_blocks_to_keep, get_hbm_pool
 from .metrics import MooncakeStoreConnectorStats, MooncakeStorePromMetrics
@@ -435,6 +436,12 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
         assert self.connector_worker is not None
         self.connector_worker.register_kv_caches(kv_caches)
+        # VLLM_MOONCAKE_STORE_EGM_COALESCE (egm_coalesce.py): store gets/puts as
+        # one copy per key through an HBM staging pool. Default off: no-op.
+        if any(egm_plan.mode()):
+            from . import egm_coalesce
+
+            egm_coalesce.install(self.connector_worker, kv_caches)
 
     def unregister_kv_caches(self) -> None:
         assert self.connector_worker is not None
