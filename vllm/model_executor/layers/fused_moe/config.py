@@ -1418,6 +1418,9 @@ class FusedMoEConfig:
     # ``input_global_scale`` placeholder, which is indistinguishable from a
     # calibrated per-tensor scale of 1.0.
     qat_activation_key: QuantKey | None = None
+    # Static FC2 input (dequantization) scale of that QAT recipe, for
+    # checkpoints that ship a placeholder; used only in per-token mode Q.
+    qat_fc2_input_scale: float | None = None
     # Whether to force MXFP4 (a4w4) MoE activations for DeepSeek V4.1 on
     # ROCm/AITER. Opt-in via VLLM_ROCM_USE_AITER_MOE_A4W4_DSV4=1; rejected
     # for any other model type. Resolved here, not in the forward path,

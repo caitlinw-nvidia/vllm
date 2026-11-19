@@ -137,6 +137,11 @@ def reload_weights_from_iterator(
         finish_reload(model, model_config, device)
 
     else:
+        if any(getattr(m, "localized_shards", None) for m in model.modules()):
+            raise NotImplementedError(
+                "Kernel-format reload cannot update locality-domain MoE shards; "
+                "reload with `is_checkpoint_format=True`."
+            )
         # load weights from kernel format
         logger.warning_once(
             "Reloading with `is_checkpoint_format=False` requires that "

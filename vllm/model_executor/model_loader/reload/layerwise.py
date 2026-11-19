@@ -478,7 +478,11 @@ def _copy_and_restore_kernel_tensors(layer: torch.nn.Module, info: LayerReloadin
     parameters, buffers = info.kernel_tensors
     non_persistent = info.kernel_non_persistent_buffers
     loaded_tensor_names = {name for name, _ in info.loaded_weights}
+    # Released full-width MoE weights have no storage; their shards were rewritten.
+    released = getattr(layer, "localized_freed_full_weight_names", ())
     for name, param in parameters.items():
+        if name in released:
+            continue
         param.data.copy_(getattr(layer, name))
     for name, buffer in buffers.items():
         if name not in layer._buffers:

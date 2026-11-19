@@ -118,6 +118,7 @@ def FusedMoEFactory(
     activation_situ_beta: float | None = None,
     activation_situ_linear_beta: float | None = None,
     qat_activation_key: QuantKey | None = None,
+    qat_fc2_input_scale: float | None = None,
     e_score_correction_bias: torch.Tensor | None = None,
     apply_router_weight_on_input: bool = False,
     activation: str = "silu",
@@ -193,6 +194,8 @@ def FusedMoEFactory(
         activation_situ_linear_beta: SituGLU linear beta
         qat_activation_key: Activation quantization scheme the experts were
             trained against, for checkpoints that do not record it
+        qat_fc2_input_scale: Static FC2 input scale of that QAT recipe, for
+            checkpoints that do not record it
         e_score_correction_bias: Expert score correction bias tensor
         apply_router_weight_on_input: Whether to apply router weights on input
         activation: Activation function name ("silu", "gelu", etc.)
@@ -407,6 +410,7 @@ def FusedMoEFactory(
         activation_situ_beta=activation_situ_beta,
         activation_situ_linear_beta=activation_situ_linear_beta,
         qat_activation_key=qat_activation_key,
+        qat_fc2_input_scale=qat_fc2_input_scale,
         max_capture_size=vllm_config.compilation_config.max_cudagraph_capture_size,
         skip_final_all_reduce=skip_final_all_reduce,
     )
