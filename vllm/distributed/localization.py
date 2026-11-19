@@ -5,12 +5,17 @@
 Initialize before weight allocation and CUDA graph capture; all layers share
 these resources. Enable with VLLM_USE_LOCALITY_DOMAINS. Optional
 VLLM_MOE_LOCALIZE_BACKFILL adds SMs outside each domain's local allocation.
-Requires upstream PyTorch LocalizedAllocator, SMPartition, and
-`torch.cuda.execute_on_streams` APIs (nightly from 2026-10-08, 2.16), FlashInfer
-with locality-domain MoE support (main after flashinfer-ai/flashinfer#6488; no
-0.7.x release has it), CUDA driver and cuda.bindings 13.4+, and a GPU with
-multiple locality domains. When any of these is missing, localization logs why
-and is disabled; the ordinary full-width MoE path runs instead.
+Requires upstream PyTorch LocalizedAllocator and SMPartition APIs, CUDA driver
+and cuda.bindings 13.4+, and a GPU with multiple locality domains. When any of
+these is missing, localization logs why and is disabled; the ordinary
+full-width MoE path runs instead.
+
+Each MoE backend checks its own FlashInfer support when it shards a layer and
+keeps the layer full width without it: the CuTeDSL backend needs
+`torch.cuda.execute_on_streams` (PyTorch nightly from 2026-10-08, 2.16) and
+FlashInfer main after flashinfer-ai/flashinfer#6488
+(localized_moe_unsupported_reason); the TRT-LLM backend needs a FlashInfer
+whose TRT-LLM NVFP4 MoE ops take `localized_weights`.
 """
 
 from __future__ import annotations
@@ -143,11 +148,13 @@ def _append_aux_resource(res: LocalizedResources) -> None:
 
 
 def localized_moe_unsupported_reason() -> str | None:
-    """Explain why the installed torch/FlashInfer cannot run the localized MoE.
+    """Explain why the installed torch/FlashInfer cannot run the localized
+    CuTeDSL MoE.
 
-    Returns None when both provide the APIs FlashInfer's locality-domain path
-    calls. Checked before any hardware is touched so an unsupported stack never
-    shards weights it cannot use.
+    Returns None when both provide the APIs FlashInfer's CuTeDSL locality-domain
+    path calls. The CuTeDSL weight preparation checks it before it shards a
+    layer, so an unsupported stack never shards weights it cannot use. The
+    TRT-LLM backend needs neither API and checks its own FlashInfer ops.
     """
     from vllm.utils.flashinfer import has_flashinfer_localized_moe
 
@@ -193,15 +200,6 @@ def maybe_init_localized_resources(
     except ImportError as e:
         logger.warning(
             "[locality domains] localization requested but torch lacks the API: %s", e
-        )
-        return None
-
-    reason = localized_moe_unsupported_reason()
-    if reason is not None:
-        logger.warning(
-            "[locality domains] localization requested but unsupported by the "
-            "installed stack: %s; using the full-width MoE path",
-            reason,
         )
         return None
 
