@@ -250,6 +250,8 @@ if TYPE_CHECKING:
     VLLM_MXFP8_CUBLASLT_MIN_M: int = 0
     VLLM_MINIMAX_M3_SCORER_ONE_WAVE: bool = False
     VLLM_MINIMAX_M3_DEP_TOPK_PDL: bool = True
+    VLLM_MINIMAX_M3_Q8KV4_PREFILL_CHUNK_TOKENS: int = 0
+    VLLM_MINIMAX_M3_INDEXER_SCORE_BUFFER_MB: int = 0
     VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR: str | None = None
     VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS: list[str] | None = None
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
@@ -1947,6 +1949,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # PDL copy of topkGating (same outputs). Default on; 0 keeps the stock kernel.
     "VLLM_MINIMAX_M3_DEP_TOPK_PDL": lambda: (
         os.getenv("VLLM_MINIMAX_M3_DEP_TOPK_PDL", "1") == "1"
+    ),
+    # MiniMax-M3 NVFP4 KV cache prefill: reserve the Q8KV4 split workspace
+    # for this many query tokens and run longer prefills in chunks of at
+    # most that many. 0 = off (reserved for max_num_batched_tokens).
+    "VLLM_MINIMAX_M3_Q8KV4_PREFILL_CHUNK_TOKENS": lambda: int(
+        os.getenv("VLLM_MINIMAX_M3_Q8KV4_PREFILL_CHUNK_TOKENS", "0").strip() or "0"
+    ),
+    # MiniMax-M3 Q8KV8 prefill indexer: one score buffer of this many MiB,
+    # reserved in the profiling run, with prefill chunks split to fit it.
+    # 0 = off (a fresh buffer per plan).
+    "VLLM_MINIMAX_M3_INDEXER_SCORE_BUFFER_MB": lambda: int(
+        os.getenv("VLLM_MINIMAX_M3_INDEXER_SCORE_BUFFER_MB", "0").strip() or "0"
     ),
     # Control the cache sized used by the xgrammar compiler. The default
     # of 512 MB should be enough for roughly 1000 JSON schemas.

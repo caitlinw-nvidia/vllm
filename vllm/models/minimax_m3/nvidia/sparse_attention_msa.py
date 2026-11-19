@@ -15,7 +15,7 @@ Q8KV4 kernels.
 import functools
 import os
 import weakref
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
@@ -42,12 +42,18 @@ from vllm.models.minimax_m3.nvidia.msa_cutlass_sparse_decode import (
     NVFP4_BLOCK_SCALE_SHIFT,
     MSACutlassDecodeMetadata,
     MSACutlassDecodePlanCache,
+    is_nvfp4_kv_cache,
     msa_cutlass_sparse_decode,
     nvfp4_kv_cache_views,
     prepare_decode_metadata,
     should_prepare_decode_metadata,
     supports_cutlass_sparse_decode,
     uses_q8kv4_decode,
+)
+from vllm.models.minimax_m3.nvidia.prefill_memory import (
+    chunk_prefill_tensors,
+    plan_prefill_query_chunks,
+    q8kv4_prefill_chunk_tokens,
 )
 from vllm.platforms import current_platform
 from vllm.utils.torch_utils import get_dtype_size, nvfp4_kv_cache_full_dim
@@ -288,6 +294,29 @@ def _unpad_prefill_output(padded: torch.Tensor, out: torch.Tensor) -> None:
     )
 
 
+@dataclass
+class MiniMaxM3SparseMSAPrefillChunk:
+    """One capped Q8KV4 prefill launch: prefill-local query tokens
+    `[token_start, token_end)` with chunk-local metadata."""
+
+    token_start: int
+    token_end: int
+    cu_seqlens_q: torch.Tensor
+    cu_seqlens_k: torch.Tensor
+    seq_lens: torch.Tensor
+    block_table: torch.Tensor
+    max_query_len: int
+    max_seq_len: int
+    total_kv_blocks: int
+
+
+@dataclass
+class MiniMaxM3SparseMSAPrefillMetadata(MiniMaxM3SparsePrefillMetadata):
+    # The Q8KV4 prefill launches when the prefill tokens exceed the workspace's
+    # token cap (VLLM_MINIMAX_M3_Q8KV4_PREFILL_CHUNK_TOKENS).
+    chunks: list[MiniMaxM3SparseMSAPrefillChunk] | None = None
+
+
 class MiniMaxM3SparseMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
     """Prepare MSA plans only for decode shapes supported by `fmha_sm100`."""
 
@@ -315,6 +344,13 @@ class MiniMaxM3SparseMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
         )
         self.msa_cutlass_plan_cache = MSACutlassDecodePlanCache()
         self.msa_cutlass_min_batch_size = _get_msa_cutlass_min_batch_size()
+        # Query tokens one Q8KV4 prefill launch may cover (NVFP4 KV cache): one
+        # step's tokens, or VLLM_MINIMAX_M3_Q8KV4_PREFILL_CHUNK_TOKENS.
+        self.prefill_chunk_tokens: int | None = None
+        if is_nvfp4_kv_cache(self.kv_cache_dtype):
+            self.prefill_chunk_tokens = q8kv4_prefill_chunk_tokens(
+                vllm_config.scheduler_config.max_num_batched_tokens
+            )
 
     def build(
         self,
@@ -327,6 +363,18 @@ class MiniMaxM3SparseMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
             common_attn_metadata,
             fast_build,
         )
+        prefill = metadata.prefill
+        if (
+            prefill is not None
+            and self.prefill_chunk_tokens is not None
+            and metadata.num_prefill_tokens > self.prefill_chunk_tokens
+        ):
+            metadata.prefill = MiniMaxM3SparseMSAPrefillMetadata(
+                **{f.name: getattr(prefill, f.name) for f in fields(prefill)},
+                chunks=self._prefill_chunks(
+                    prefill, common_attn_metadata, metadata.num_decodes
+                ),
+            )
         decode = metadata.decode
         if decode is None:
             return metadata
@@ -365,6 +413,43 @@ class MiniMaxM3SparseMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
         )
         return metadata
 
+    def _prefill_chunks(
+        self,
+        prefill: MiniMaxM3SparsePrefillMetadata,
+        common_attn_metadata: CommonAttentionMetadata,
+        num_decodes: int,
+    ) -> list[MiniMaxM3SparseMSAPrefillChunk]:
+        """Cut the prefill into launches the capped workspace can hold."""
+        assert self.prefill_chunk_tokens is not None
+        num_reqs = common_attn_metadata.num_reqs
+        qsl_cpu = common_attn_metadata.query_start_loc_cpu[num_decodes : num_reqs + 1]
+        seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+        assert seq_lens_cpu is not None
+        plan = plan_prefill_query_chunks(
+            (qsl_cpu - qsl_cpu[0]).tolist(),
+            seq_lens_cpu[num_decodes:num_reqs].tolist(),
+            self.prefill_chunk_tokens,
+        )
+        chunks = []
+        for c in plan:
+            cu_q, cu_k, seq_lens, block_table = chunk_prefill_tensors(
+                c, prefill.cu_seqlens_q, prefill.seq_lens, prefill.block_table
+            )
+            chunks.append(
+                MiniMaxM3SparseMSAPrefillChunk(
+                    token_start=c.token_start,
+                    token_end=c.token_end,
+                    cu_seqlens_q=cu_q,
+                    cu_seqlens_k=cu_k,
+                    seq_lens=seq_lens,
+                    block_table=block_table,
+                    max_query_len=c.max_query_len,
+                    max_seq_len=c.max_seq_len,
+                    total_kv_blocks=c.total_kv_blocks,
+                )
+            )
+        return chunks
+
 
 class MiniMaxM3SparseMSABaseImpl(MiniMaxM3SparseImpl):
     """What the MSA impls share: CUTLASS decode plans and the prefill CSR."""
@@ -398,6 +483,27 @@ class MiniMaxM3SparseMSABaseImpl(MiniMaxM3SparseImpl):
     ):
         """`qhead_per_kv` is the Q heads per KV head the prefill kernel runs
         (its tile packs 128 // qhead_per_kv tokens); default the layer's."""
+        return self._build_csr(
+            topk[nd:num_tokens],
+            p.cu_seqlens_q,
+            p.cu_seqlens_k,
+            max_seq_len=p.max_seq_len,
+            max_query_len=p.max_query_len,
+            total_kv_blocks=p.total_kv_blocks,
+            qhead_per_kv=qhead_per_kv,
+        )
+
+    def _build_csr(
+        self,
+        topk_rows: torch.Tensor,
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        *,
+        max_seq_len: int,
+        max_query_len: int,
+        total_kv_blocks: int,
+        qhead_per_kv: int | None = None,
+    ):
         from vllm.third_party.fmha_sm100.sparse import build_k2q_csr
 
         if qhead_per_kv is None:
@@ -405,14 +511,14 @@ class MiniMaxM3SparseMSABaseImpl(MiniMaxM3SparseImpl):
         # [H, prefill, MK] transposed view; build_k2q_csr consumes the strided
         # view directly (topK stays innermost-contiguous).
         return build_k2q_csr(
-            topk[nd:num_tokens].transpose(0, 1),
-            p.cu_seqlens_q,
-            p.cu_seqlens_k,
+            topk_rows.transpose(0, 1),
+            cu_seqlens_q,
+            cu_seqlens_k,
             SPARSE_BLOCK_SIZE,
             total_k=0,
-            max_seqlen_k=p.max_seq_len,
-            max_seqlen_q=p.max_query_len,
-            total_rows=p.total_kv_blocks,
+            max_seqlen_k=max_seq_len,
+            max_seqlen_q=max_query_len,
+            total_rows=total_kv_blocks,
             qhead_per_kv=qhead_per_kv,
             return_schedule=True,
         )
@@ -637,6 +743,13 @@ class MiniMaxM3SparseMSANvfp4Impl(MiniMaxM3SparseMSABaseImpl):
                 f"which cannot serve this layout or device: {blocker}"
             )
         max_tokens = get_current_vllm_config().scheduler_config.max_num_batched_tokens
+        # Query tokens one prefill launch covers: one step's, or the chunk cap
+        # (VLLM_MINIMAX_M3_Q8KV4_PREFILL_CHUNK_TOKENS).
+        launch_tokens = q8kv4_prefill_chunk_tokens(max_tokens)
+        if launch_tokens < max_tokens:
+            # A chunked prefill writes BF16 per chunk, so the MXFP8 output
+            # (VLLM_MINIMAX_M3_MSA_MXFP8_OUTPUT) is not offered with the cap.
+            self.supports_mxfp8_output = False
         device_index = torch.accelerator.current_device_index()
         self._padded_prefill: _PaddedPrefillBuffers | None = None
         if self.prefill_pad_heads:
@@ -644,7 +757,7 @@ class MiniMaxM3SparseMSANvfp4Impl(MiniMaxM3SparseMSABaseImpl):
             # output (VLLM_MINIMAX_M3_MSA_MXFP8_OUTPUT) is not offered.
             self.supports_mxfp8_output = False
             self._padded_prefill = _shared_padded_prefill_buffers(
-                device_index, max_tokens, self.num_kv_heads, self.head_size
+                device_index, launch_tokens, self.num_kv_heads, self.head_size
             )
             logger.info_once(
                 "MiniMax M3 NVFP4 MSA: CUTLASS Q8KV4 decode at %d Q heads per KV "
@@ -658,10 +771,11 @@ class MiniMaxM3SparseMSANvfp4Impl(MiniMaxM3SparseMSABaseImpl):
         # NVFP4_BLOCK_SCALE_SHIFT assumes unit global scales; checked on the
         # first forward, once the checkpoint's KV scales are loaded.
         self._check_global_scales = True
+        # Reserved for the largest launch (launch_tokens).
         self._prefill_workspace = _shared_prefill_workspace(
             device_index,
             self.topk_blocks,
-            max_tokens,
+            launch_tokens,
             self.prefill_num_heads,
         )
 
@@ -754,65 +868,134 @@ class MiniMaxM3SparseMSANvfp4Impl(MiniMaxM3SparseMSABaseImpl):
             )
 
         if main_md.num_prefills > 0:
-            from vllm.third_party.fmha_sm100.prefill_q8kv4 import run_prefill
-
             p = main_md.prefill
             assert p is not None
-            k2q_row_ptr, _, schedule = self._build_prefill_csr(
-                topk,
-                nd,
-                num_tokens,
-                p,
-                qhead_per_kv=self.prefill_num_heads // self.num_kv_heads,
-            )
             k_data, k_sf, v_data, v_sf = nvfp4_kv_cache_views(kv_cache)
-            prefill_q = q_fp8[nd:]
-            prefill_out = None if out is None else out[nd:]
-            if self._padded_prefill is not None:
-                assert out is not None and output_mxfp8 is None
-                logger.info_once(
-                    "MiniMax M3 NVFP4 MSA: prefill runs the Q8KV4 kernel on the "
-                    "zero-padded query."
-                )
-                padded_q, prefill_out = _padded_prefill_views(
-                    num_tokens - nd,
-                    self.num_kv_heads,
-                    hd,
-                    self._padded_prefill,
-                    q_fp8.device,
-                )
-                prefill_q = _pad_prefill_query(prefill_q, padded_q)
-            mxfp8_kwargs: dict[str, Any] = {}
-            if output_mxfp8 is not None:
-                # Decode rows come first: the combine writes rows [nd, num_tokens)
-                # of the same activation (scales indexed from row nd) and clears
-                # the scales of its padding rows.
-                mx_data, mx_scale = output_mxfp8
-                mx_rows = mx_data[nd:num_tokens].view(-1, self.num_heads, hd)
-                mxfp8_kwargs = dict(
-                    out_mxfp8=(mx_rows, mx_scale), out_mxfp8_first_row=nd
-                )
-            run_prefill(
-                prefill_q,
-                (k_data, v_data),
-                (k_sf, v_sf),
-                kv_indices=p.block_table,
-                kv_indptr=None,
-                cu_seqlens_q=p.cu_seqlens_q,
-                cu_seqlens_k=p.cu_seqlens_k,
-                k2q_row_ptr=k2q_row_ptr,
-                schedule=schedule,
-                sm_scale=self.scale * q_scale_float,
-                topk=self.topk_blocks,
-                seqused_k=p.seq_lens,
-                k_global_scale=k_scale,
-                v_global_scale=v_scale,
-                block_scale_shift=NVFP4_BLOCK_SCALE_SHIFT,
-                out=prefill_out,
-                workspace=self._prefill_workspace,
-                **mxfp8_kwargs,
+            kv = ((k_data, v_data), (k_sf, v_sf))
+            scales = (self.scale * q_scale_float, k_scale, v_scale)
+            chunks = (
+                p.chunks if isinstance(p, MiniMaxM3SparseMSAPrefillMetadata) else None
             )
-            if self._padded_prefill is not None:
-                assert out is not None and prefill_out is not None
-                _unpad_prefill_output(prefill_out, out[nd:])
+            if chunks is None:
+                self._q8kv4_prefill(
+                    q_fp8,
+                    topk,
+                    out,
+                    output_mxfp8,
+                    nd,
+                    num_tokens,
+                    kv,
+                    scales,
+                    p.cu_seqlens_q,
+                    p.cu_seqlens_k,
+                    p.seq_lens,
+                    p.block_table,
+                    max_seq_len=p.max_seq_len,
+                    max_query_len=p.max_query_len,
+                    total_kv_blocks=p.total_kv_blocks,
+                )
+            else:
+                # The capped workspace holds one chunk's split partials; the
+                # chunks run in order on this stream, so they share it.
+                assert output_mxfp8 is None  # not offered with the chunk cap
+                for c in chunks:
+                    self._q8kv4_prefill(
+                        q_fp8,
+                        topk,
+                        out,
+                        None,
+                        nd + c.token_start,
+                        nd + c.token_end,
+                        kv,
+                        scales,
+                        c.cu_seqlens_q,
+                        c.cu_seqlens_k,
+                        c.seq_lens,
+                        c.block_table,
+                        max_seq_len=c.max_seq_len,
+                        max_query_len=c.max_query_len,
+                        total_kv_blocks=c.total_kv_blocks,
+                    )
         return result
+
+    def _q8kv4_prefill(
+        self,
+        q_fp8: torch.Tensor,
+        topk: torch.Tensor,
+        out: torch.Tensor | None,
+        output_mxfp8: tuple[torch.Tensor, torch.Tensor] | None,
+        lo: int,
+        hi: int,
+        kv: tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]],
+        scales: tuple[float, torch.Tensor | None, torch.Tensor | None],
+        cu_seqlens_q: torch.Tensor,
+        cu_seqlens_k: torch.Tensor,
+        seq_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        *,
+        max_seq_len: int,
+        max_query_len: int,
+        total_kv_blocks: int,
+    ) -> None:
+        """One Q8KV4 prefill launch over the batch's query rows `[lo, hi)`,
+        into `out` (BF16) or `output_mxfp8`."""
+        from vllm.third_party.fmha_sm100.prefill_q8kv4 import run_prefill
+
+        hd = self.head_size
+        k2q_row_ptr, _, schedule = self._build_csr(
+            topk[lo:hi],
+            cu_seqlens_q,
+            cu_seqlens_k,
+            max_seq_len=max_seq_len,
+            max_query_len=max_query_len,
+            total_kv_blocks=total_kv_blocks,
+            qhead_per_kv=self.prefill_num_heads // self.num_kv_heads,
+        )
+        prefill_q = q_fp8[lo:hi]
+        prefill_out = None if out is None else out[lo:hi]
+        if self._padded_prefill is not None:
+            assert out is not None and output_mxfp8 is None
+            logger.info_once(
+                "MiniMax M3 NVFP4 MSA: prefill runs the Q8KV4 kernel on the "
+                "zero-padded query."
+            )
+            padded_q, prefill_out = _padded_prefill_views(
+                hi - lo,
+                self.num_kv_heads,
+                hd,
+                self._padded_prefill,
+                q_fp8.device,
+            )
+            prefill_q = _pad_prefill_query(prefill_q, padded_q)
+        mxfp8_kwargs: dict[str, Any] = {}
+        if output_mxfp8 is not None:
+            # Decode rows come first: the combine writes rows [lo, hi) of the
+            # same activation (scales indexed from row lo) and clears the
+            # scales of its padding rows.
+            mx_data, mx_scale = output_mxfp8
+            mx_rows = mx_data[lo:hi].view(-1, self.num_heads, hd)
+            mxfp8_kwargs = dict(out_mxfp8=(mx_rows, mx_scale), out_mxfp8_first_row=lo)
+        sm_scale, k_scale, v_scale = scales
+        run_prefill(
+            prefill_q,
+            kv[0],
+            kv[1],
+            kv_indices=block_table,
+            kv_indptr=None,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            k2q_row_ptr=k2q_row_ptr,
+            schedule=schedule,
+            sm_scale=sm_scale,
+            topk=self.topk_blocks,
+            seqused_k=seq_lens,
+            k_global_scale=k_scale,
+            v_global_scale=v_scale,
+            block_scale_shift=NVFP4_BLOCK_SCALE_SHIFT,
+            out=prefill_out,
+            workspace=self._prefill_workspace,
+            **mxfp8_kwargs,
+        )
+        if self._padded_prefill is not None:
+            assert out is not None and prefill_out is not None
+            _unpad_prefill_output(prefill_out, out[lo:hi])

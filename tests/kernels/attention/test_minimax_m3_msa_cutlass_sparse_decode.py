@@ -1604,6 +1604,118 @@ def test_msa_prefill_nvfp4_padded_heads_match_unpadded(
     assert not padded._padded_prefill.query[:, :, 8:].view(torch.uint8).any()
 
 
+@pytest.mark.parametrize("chunk_tokens", [100, 256])
+@pytest.mark.parametrize(
+    ("num_q_heads", "num_kv_heads"),
+    [pytest.param(64, 4, id="tp1"), pytest.param(16, 1, id="tp4")],
+)
+def test_msa_prefill_nvfp4_capped_workspace_chunks_match_one_launch(
+    num_q_heads: int,
+    num_kv_heads: int,
+    chunk_tokens: int,
+    default_vllm_config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """VLLM_MINIMAX_M3_Q8KV4_PREFILL_CHUNK_TOKENS reserves the Q8KV4 prefill
+    workspace for the cap, and the prefill then runs in the query-token chunks
+    the metadata builder plans. A request cut by a chunk boundary keeps its
+    earlier queries as KV context, so every query's output is bitwise the
+    one-launch output."""
+    from dataclasses import fields, replace
+
+    from vllm.models.minimax_m3.nvidia.sparse_attention_msa import (
+        MiniMaxM3SparseMSAPrefillMetadata,
+    )
+
+    _skip_without_q8kv4_prefill(num_q_heads, num_kv_heads)
+    torch.manual_seed(0)
+    q_lens = [300, 128, 77]
+    seq_lens_list = [300, 640, 1100]
+    block_table, num_pages = _make_paged_layout(seq_lens_list)
+    k_scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
+    v_scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
+    kv_cache, _ = _make_nvfp4_kv_cache(
+        num_pages, num_kv_heads, "nvfp4", k_scale, v_scale
+    )
+    total_q = sum(q_lens)
+    metadata, topk = _make_prefill_metadata(
+        q_lens, seq_lens_list, block_table, num_kv_heads
+    )
+    layer_name = "model.layers.0.self_attn.attn"
+    layer = SimpleNamespace(
+        layer_name=layer_name,
+        topk_indices_buffer=topk,
+        _q_scale_float=1.0,
+        _k_scale=k_scale,
+        _v_scale=v_scale,
+    )
+    query = torch.randn(
+        total_q, num_q_heads * HEAD_DIM, dtype=torch.bfloat16, device="cuda"
+    ).to(torch.float8_e4m3fn)
+    common = dict(
+        num_heads=num_q_heads,
+        head_size=HEAD_DIM,
+        scale=SM_SCALE,
+        num_kv_heads=num_kv_heads,
+        topk_blocks=TOPK,
+        sparse_block_size=BLOCK_SIZE,
+    )
+
+    def run(impl, md) -> torch.Tensor:
+        forward_context = ForwardContext(
+            no_compile_layers={}, attn_metadata={layer_name: md}, slot_mapping={}
+        )
+        with override_forward_context(forward_context):
+            out = impl.forward(
+                layer,
+                query,
+                kv_cache,
+                torch.full(
+                    (total_q, num_q_heads * HEAD_DIM),
+                    float("nan"),
+                    dtype=torch.bfloat16,
+                    device="cuda",
+                ),
+            )
+        current_platform.synchronize()
+        return out
+
+    expected = run(MiniMaxM3SparseMSANvfp4Impl(**common), metadata)
+
+    monkeypatch.setenv("VLLM_MINIMAX_M3_Q8KV4_PREFILL_CHUNK_TOKENS", str(chunk_tokens))
+    capped = MiniMaxM3SparseMSANvfp4Impl(**common)
+    # One chunk's split partials fit the workspace; the MXFP8 output, written
+    # for one launch per step, is not offered with the cap.
+    assert capped._prefill_workspace is not None
+    assert not capped.supports_mxfp8_output
+    # The metadata builder's chunk plan for this batch (prefill only).
+    qsl = [0, *torch.tensor(q_lens).cumsum(0).tolist()]
+    chunks = MiniMaxM3SparseMSAMetadataBuilder._prefill_chunks(
+        SimpleNamespace(prefill_chunk_tokens=chunk_tokens),  # type: ignore[arg-type]
+        metadata.prefill,
+        SimpleNamespace(
+            num_reqs=len(q_lens),
+            query_start_loc_cpu=torch.tensor(qsl, dtype=torch.int32),
+            seq_lens_cpu_upper_bound=torch.tensor(seq_lens_list, dtype=torch.int32),
+        ),
+        0,
+    )
+    assert [c.token_start for c in chunks] == list(range(0, total_q, chunk_tokens))
+    # At least one request is cut by a chunk boundary.
+    assert any(c.token_start not in qsl for c in chunks)
+    prefill = metadata.prefill
+    assert prefill is not None
+    chunked = replace(
+        metadata,
+        prefill=MiniMaxM3SparseMSAPrefillMetadata(
+            **{f.name: getattr(prefill, f.name) for f in fields(prefill)},
+            chunks=chunks,
+        ),
+    )
+    actual = run(capped, chunked)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
 def test_msa_triton_decode_fallback_reads_dequantized_query_fp8() -> None:
     """With CUTLASS decode on but not planned for the batch, the Triton decode
     fallback attends with the dequantized E4M3 query."""

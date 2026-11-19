@@ -1675,6 +1675,106 @@ def test_nvfp4_indexer_impl_matches_reference(
 
 
 @_requires_q8_indexer
+@pytest.mark.parametrize("num_idx_heads", [1, 4])
+def test_nvfp4_indexer_score_buffer_cap_keeps_every_top_k(
+    num_idx_heads, monkeypatch, workspace_init
+):
+    """VLLM_MINIMAX_M3_INDEXER_SCORE_BUFFER_MB: every prefill plan scores into
+    one persistent buffer of the cap, and a request whose scores do not fit it
+    alone is cut into query segments that keep their earlier queries as KV
+    context. Every query's top-k is the uncapped indexer's."""
+    import vllm.models.minimax_m3.common.indexer as indexer_mod
+    from tests.v1.attention.utils import (
+        BatchSpec,
+        create_common_attn_metadata,
+        create_vllm_config,
+    )
+    from vllm.config import set_current_vllm_config
+    from vllm.forward_context import set_forward_context
+    from vllm.models.minimax_m3.nvidia import indexer_nvfp4
+
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    monkeypatch.setattr(indexer_mod, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(indexer_nvfp4, "_SCORE_BUFFERS", {})
+    vllm_config = create_vllm_config(
+        block_size=BLOCK_SIZE, max_model_len=8192, max_num_batched_tokens=8192
+    )
+    vllm_config.model_config.hf_config.index_n_heads = num_idx_heads
+
+    # Two decodes, then three prefills. The last prefill's 6000 queries at a
+    # 63-page context need 1.5 MiB of scores per index head, more than the
+    # 1 MiB cap holds, so it is cut into query segments.
+    batch = BatchSpec(
+        seq_lens=[2305, 900, 2624, 100, 8000], query_lens=[1, 1, 64, 100, 6000]
+    )
+    prefill_starts = {0, 64, 164}
+    common = create_common_attn_metadata(batch, BLOCK_SIZE, device)
+    num_blocks = common.block_table_tensor.shape[1]
+    num_physical = batch.batch_size * num_blocks
+    common.block_table_tensor = torch.randperm(
+        num_physical, device=device, dtype=torch.int32
+    ).view(batch.batch_size, num_blocks)
+    num_tokens = batch.compute_num_tokens()
+    index_cache = _random_nvfp4_index_pages(num_physical)
+    index_q = (
+        torch.randn(num_tokens, num_idx_heads * HEAD_DIM, device=device) * 0.5
+    ).to(torch.float8_e4m3fn)
+    spec = MLAAttentionSpec(
+        block_size=BLOCK_SIZE,
+        num_kv_heads=1,
+        head_size=_NVFP4_PAGE_WIDTH,
+        dtype=torch.uint8,
+    )
+
+    def run(cap_mb: int):
+        env = "VLLM_MINIMAX_M3_INDEXER_SCORE_BUFFER_MB"
+        if cap_mb:
+            monkeypatch.setenv(env, str(cap_mb))
+        else:
+            monkeypatch.delenv(env, raising=False)
+        with set_current_vllm_config(vllm_config):
+            impl = indexer_nvfp4.MiniMaxM3IndexerNvfp4Impl(
+                prefix=f"idx_nvfp4_cap{cap_mb}",
+                num_kv_heads=num_idx_heads,
+                scale=HEAD_DIM**-0.5,
+                topk_blocks=TOPK,
+                sparse_block_size=BLOCK_SIZE,
+                num_index_heads=num_idx_heads,
+                index_head_dim=HEAD_DIM,
+                init_blocks=0,
+                local_blocks=1,
+                indexer_kv_dtype="nvfp4",
+            )
+            builder = indexer_nvfp4.MiniMaxM3IndexerNvfp4MetadataBuilder(
+                spec, [impl.index_cache.prefix], vllm_config, device
+            )
+        builder.reorder_batch_threshold = 1
+        impl.index_cache.kv_cache = index_cache
+        impl.topk_indices_buffer = torch.full(
+            (num_tokens, num_idx_heads, TOPK), -2, dtype=torch.int32, device=device
+        )
+        md = builder.build(0, common)
+        with set_forward_context({impl.index_cache.prefix: md}, vllm_config):
+            impl(index_q)
+        torch.accelerator.synchronize()
+        return builder, md, impl.topk_indices_buffer
+
+    _, md_ref, expected = run(0)
+    assert not indexer_nvfp4._SCORE_BUFFERS
+    builder, md, actual = run(1)
+    # The impl reserved the one buffer (in the profiling run) the builder uses.
+    assert builder.score_buffer is not None
+    assert [buf.data_ptr() for buf in indexer_nvfp4._SCORE_BUFFERS.values()] == [
+        builder.score_buffer.data_ptr()
+    ]
+    assert builder.score_buffer.numel() * 4 == 1 << 20
+    assert len(md.prefill_chunks) > len(md_ref.prefill_chunks)
+    assert any(c.token_start not in prefill_starts for c in md.prefill_chunks)
+    assert torch.equal(actual, expected)
+
+
+@_requires_q8_indexer
 @pytest.mark.parametrize("decode_query_len", [1, 3, 8])
 @pytest.mark.parametrize("num_idx_heads", [1, 2, 4])
 def test_nvfp4_indexer_decode_cuda_graph_replay(

@@ -33,6 +33,7 @@ import torch
 
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.models.minimax_m3.common.indexer import (
     MiniMaxM3IndexerBackend,
     MiniMaxM3IndexerImpl,
@@ -47,6 +48,12 @@ from vllm.models.minimax_m3.nvidia.indexer_nvfp4_decode_cp import (
 from vllm.models.minimax_m3.nvidia.ops.gather_nvfp4_index_k import (
     minimax_m3_gather_nvfp4_index_k_fp8,
 )
+from vllm.models.minimax_m3.nvidia.prefill_memory import (
+    IndexerSegment,
+    indexer_score_buffer_bytes,
+    indexer_score_view,
+    plan_indexer_prefill_chunks,
+)
 from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import (
     AttentionBackend,
@@ -56,6 +63,8 @@ from vllm.v1.attention.backend import (
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm.v1.worker.workspace import current_workspace_manager
+
+logger = init_logger(__name__)
 
 PAGE_SIZE = 128
 HEAD_DIM = 128
@@ -88,6 +97,54 @@ def max_gather_pages(vllm_config: VllmConfig) -> int:
         4 * vllm_config.scheduler_config.max_num_batched_tokens,
     )
     return cdiv(tokens, PAGE_SIZE)
+
+
+# Persistent prefill score buffers (VLLM_MINIMAX_M3_INDEXER_SCORE_BUFFER_MB),
+# one per device and size, shared by every builder and layer of the process:
+# a plan's scores are written and consumed by its TopK back to back on one
+# stream, so consecutive chunks and layers can reuse the same memory.
+_SCORE_BUFFERS: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def score_buffer_bytes(vllm_config: VllmConfig, num_heads: int) -> int:
+    """Bytes of the persistent prefill score buffer; 0 when the cap is off."""
+    nbytes = indexer_score_buffer_bytes(
+        vllm_config.scheduler_config.max_num_batched_tokens,
+        vllm_config.model_config.max_model_len,
+        num_heads,
+    )
+    if nbytes and vllm_config.parallel_config.use_ubatching:
+        # The per-micro-batch builders would share one buffer; not validated.
+        raise ValueError(
+            "VLLM_MINIMAX_M3_INDEXER_SCORE_BUFFER_MB shares one score buffer "
+            "between the per-micro-batch builders, which is not validated with "
+            "micro-batching (DBO); unset it or disable micro-batching."
+        )
+    return nbytes
+
+
+def get_score_buffer(device: torch.device, nbytes: int) -> torch.Tensor:
+    """The flat fp32 persistent score buffer of `nbytes` on `device`."""
+    device = torch.device(device)
+    index = (
+        device.index
+        if device.index is not None
+        else torch.accelerator.current_device_index()
+    )
+    key = (index, nbytes)
+    buf = _SCORE_BUFFERS.get(key)
+    if buf is None and _SCORE_BUFFERS:
+        logger.warning(
+            "Indexer score buffer %s was not reserved by the profiling run "
+            "(reserved: %s); it is not in the KV budget.",
+            key,
+            list(_SCORE_BUFFERS),
+        )
+    if buf is None:
+        buf = _SCORE_BUFFERS[key] = torch.empty(
+            nbytes // 4, dtype=torch.float32, device=torch.device(device.type, index)
+        )
+    return buf
 
 
 class MiniMaxM3IndexerNvfp4Backend(MiniMaxM3IndexerBackend):
@@ -155,6 +212,12 @@ class MiniMaxM3IndexerNvfp4MetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
                 f"{self.num_index_heads}."
             )
         self.max_gather_pages = max_gather_pages(vllm_config)
+        # Opt-in persistent prefill score buffer; None keeps the wrapper's
+        # fresh per-plan buffer and request-granular chunks.
+        self.score_buffer: torch.Tensor | None = None
+        nbytes = score_buffer_bytes(vllm_config, self.num_index_heads)
+        if nbytes:
+            self.score_buffer = get_score_buffer(device, nbytes)
         # Decode wrapper per padded decode batch size and query length.
         self.decode_wrappers: dict[tuple[int, int], Any] = {}
         # Decode CP (opt-in); static, so all ranks and graphs agree.
@@ -265,9 +328,14 @@ class MiniMaxM3IndexerNvfp4MetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
 
         prefill_chunks: list[MiniMaxM3IndexerNvfp4PrefillChunk] = []
         if num_prefills > 0:
-            prefill_chunks = self._build_prefill_chunks(
-                common_attn_metadata, num_decodes
-            )
+            if self.score_buffer is None:
+                prefill_chunks = self._build_prefill_chunks(
+                    common_attn_metadata, num_decodes
+                )
+            else:
+                prefill_chunks = self._build_capped_prefill_chunks(
+                    common_attn_metadata, num_decodes, self.score_buffer
+                )
 
         return MiniMaxM3IndexerNvfp4Metadata(
             seq_lens=seq_lens,
@@ -375,6 +443,122 @@ class MiniMaxM3IndexerNvfp4MetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
             start = end
         return chunks
 
+    def _build_capped_prefill_chunks(
+        self,
+        common_attn_metadata: CommonAttentionMetadata,
+        num_decodes: int,
+        score_buffer: torch.Tensor,
+    ) -> list[MiniMaxM3IndexerNvfp4PrefillChunk]:
+        """`_build_prefill_chunks` with every plan scoring into the persistent
+        buffer: chunks also fit its size, and a request whose scores alone do
+        not fit is cut into query segments (a cut request keeps its earlier
+        queries as KV context, so every query's scores are unchanged)."""
+        _, prefill_wrapper_cls = _msa_indexers()
+        num_reqs = common_attn_metadata.num_reqs
+        seq_lens = common_attn_metadata.seq_lens
+        block_table = common_attn_metadata.block_table_tensor
+        qsl_cpu = common_attn_metadata.query_start_loc_cpu[num_decodes : num_reqs + 1]
+        # Host-side lengths, as in _build_prefill_chunks.
+        seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+        assert seq_lens_cpu is not None
+        seq_lens_cpu = seq_lens_cpu[num_decodes:num_reqs]
+        qsl_local = (qsl_cpu - qsl_cpu[0]).tolist()
+        device = seq_lens.device
+        plan = plan_indexer_prefill_chunks(
+            qsl_local,
+            seq_lens_cpu.tolist(),
+            max_gather_pages=self.max_gather_pages,
+            num_heads=self.num_index_heads,
+            score_budget_bytes=score_buffer.numel() * 4,
+        )
+
+        chunks = []
+        for segments in plan:
+            chunks.append(
+                self._plan_segments(
+                    prefill_wrapper_cls,
+                    segments,
+                    qsl_local,
+                    num_decodes,
+                    seq_lens,
+                    block_table,
+                    score_buffer,
+                    device,
+                )
+            )
+        return chunks
+
+    def _plan_segments(
+        self,
+        prefill_wrapper_cls: Any,
+        segments: list[IndexerSegment],
+        qsl_local: list[int],
+        num_decodes: int,
+        seq_lens: torch.Tensor,
+        block_table: torch.Tensor,
+        score_buffer: torch.Tensor,
+        device: torch.device,
+    ) -> MiniMaxM3IndexerNvfp4PrefillChunk:
+        n = len(segments)
+        first, last = segments[0], segments[-1]
+        num_tokens = [s.num_tokens for s in segments]
+        history = [s.history_pages for s in segments]
+        total_pages = sum(history)
+        max_seq_len = max(s.seq_len for s in segments)
+        width = cdiv(max_seq_len, PAGE_SIZE)
+        # [cu_seqlens_q | num_pages | page_offsets | compact block table] in
+        # one pinned buffer for a single asynchronous H2D copy.
+        staging = torch.empty(3 * n + 1 + n * width, dtype=torch.int32, pin_memory=True)
+        cu_seqlens_q, pages, offsets, table = staging.split([n + 1, n, n, n * width])
+        cu_seqlens_q[0] = 0
+        torch.cumsum(
+            torch.tensor(num_tokens, dtype=torch.int32), 0, out=cu_seqlens_q[1:]
+        )
+        pages.copy_(torch.tensor(history, dtype=torch.int32))
+        torch.cumsum(pages, 0, dtype=torch.int32, out=offsets)
+        offsets.sub_(pages)
+        cols = torch.arange(width, dtype=torch.int32)
+        table.view(n, width).copy_(
+            torch.where(cols < pages[:, None], offsets[:, None] + cols, 0)
+        )
+        staging_gpu = staging.to(device, non_blocking=True)
+        cu_seqlens_q_gpu, pages_gpu, offsets_gpu, table_gpu = staging_gpu.split(
+            [n + 1, n, n, n * width]
+        )
+        lo, hi = num_decodes + first.req, num_decodes + last.req + 1
+        assert hi - lo == n, "indexer chunk segments must be consecutive requests"
+        chunk_seq_lens = seq_lens[lo:hi]
+        tail = (qsl_local[last.req + 1] - qsl_local[last.req]) - last.q_end
+        if tail:
+            # The cut request's KV ends after the chunk's last query.
+            chunk_seq_lens = chunk_seq_lens.clone()
+            chunk_seq_lens[-1:].sub_(tail)
+        token_start = qsl_local[first.req] + first.q_start
+        token_end = qsl_local[last.req] + last.q_end
+        total_q = token_end - token_start
+        wrapper = prefill_wrapper_cls(num_heads=self.num_index_heads)
+        wrapper.plan(
+            cu_seqlens_q_gpu,
+            chunk_seq_lens,
+            table_gpu.view(n, width),
+            total_q=total_q,
+            max_seqlen_q=max(num_tokens),
+            max_seqlen_k=max_seq_len,
+            score_out=indexer_score_view(
+                score_buffer, total_q, self.num_index_heads, max_seq_len
+            ),
+        )
+        return MiniMaxM3IndexerNvfp4PrefillChunk(
+            wrapper=wrapper,
+            token_start=token_start,
+            token_end=token_end,
+            block_table=block_table[lo:hi],
+            num_pages=pages_gpu,
+            page_offsets=offsets_gpu,
+            total_pages=total_pages,
+            max_pages=max(history),
+        )
+
 
 class MiniMaxM3IndexerNvfp4Impl(MiniMaxM3IndexerImpl):
     """Decode: Q8KV4 on NVFP4 pages. Prefill: FP8 gather + Q8KV8."""
@@ -401,6 +585,7 @@ class MiniMaxM3IndexerNvfp4Impl(MiniMaxM3IndexerImpl):
             )
         vllm_config = get_current_vllm_config()
         self.max_gather_pages = max_gather_pages(vllm_config)
+        self.score_buffer_bytes = score_buffer_bytes(vllm_config, self.num_index_heads)
         # Per-layer decode-CP buffers (collective: same layer order on all ranks).
         self.decode_cp = get_nvfp4_indexer_decode_cp(
             num_index_heads=self.num_index_heads,
@@ -414,6 +599,12 @@ class MiniMaxM3IndexerNvfp4Impl(MiniMaxM3IndexerImpl):
         current_workspace_manager().get_simultaneous(
             ((self.max_gather_pages, PAGE_SIZE, HEAD_DIM), torch.float8_e4m3fn)
         )
+        if self.score_buffer_bytes:
+            # Allocated inside the profiling run so the KV budget counts it.
+            get_score_buffer(
+                torch.device("cuda", torch.accelerator.current_device_index()),
+                self.score_buffer_bytes,
+            )
 
     def forward(
         self,
