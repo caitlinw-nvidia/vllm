@@ -252,6 +252,7 @@ if TYPE_CHECKING:
     VLLM_MINIMAX_M3_DEP_TOPK_PDL: bool = True
     VLLM_MINIMAX_M3_Q8KV4_PREFILL_CHUNK_TOKENS: int = 0
     VLLM_MINIMAX_M3_INDEXER_SCORE_BUFFER_MB: int = 0
+    VLLM_MINIMAX_M3_DEP_FUSED_NORM_CHECK: bool = False
     VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR: str | None = None
     VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS: list[str] | None = None
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
@@ -1961,6 +1962,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 = off (a fresh buffer per plan).
     "VLLM_MINIMAX_M3_INDEXER_SCORE_BUFFER_MB": lambda: int(
         os.getenv("VLLM_MINIMAX_M3_INDEXER_SCORE_BUFFER_MB", "0").strip() or "0"
+    ),
+    # Debug: compare eager MiniMax-M3 fused input norm calls with the stock
+    # chain and log any byte that differs.
+    "VLLM_MINIMAX_M3_DEP_FUSED_NORM_CHECK": lambda: bool(
+        int(os.getenv("VLLM_MINIMAX_M3_DEP_FUSED_NORM_CHECK", "0"))
     ),
     # Control the cache sized used by the xgrammar compiler. The default
     # of 512 MB should be enough for roughly 1000 JSON schemas.
