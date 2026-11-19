@@ -15,6 +15,7 @@ import torch
 from torch import nn
 from transformers import PreTrainedConfig
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import get_ep_group
 from vllm.logger import init_logger
@@ -22,6 +23,9 @@ from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_NVFP4,
     DeepGemmMegaMoEExperts,
     MegaMoEActivation,
+)
+from vllm.model_executor.layers.fused_moe.router.base_router import (
+    get_moe_padding_mask,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
     fused_topk_bias,
@@ -179,6 +183,44 @@ class MiniMaxM3MegaMoEExperts(DeepGemmMegaMoEExperts):
             prefix=prefix,
         )
 
+    def route(
+        self,
+        hidden_states: torch.Tensor,
+        router_logits: torch.Tensor,
+        e_score_correction_bias: torch.Tensor,
+        routed_scaling_factor: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The sigmoid top-k of `router_logits` with the correction bias.
+
+        On SM107 (128 or 256 experts) it runs the PDL copy of the top-k
+        kernel, which reads the bias before waiting on the router GEMM and
+        keeps the router -> experts PDL chain; VLLM_MINIMAX_M3_DEP_TOPK_PDL=0 keeps
+        the stock kernel. The outputs are the same.
+        """
+        # The ops package imports CuTe DSL; keep it out of the model import.
+        from vllm.models.minimax_m3.nvidia.ops import pdl_topk
+
+        if envs.VLLM_MINIMAX_M3_DEP_TOPK_PDL and pdl_topk.supports(
+            router_logits, "sigmoid"
+        ):
+            return pdl_topk.pdl_topk_sigmoid(
+                router_logits,
+                e_score_correction_bias,
+                self.top_k,
+                True,
+                routed_scaling_factor,
+                get_moe_padding_mask(router_logits.shape[0]),
+            )
+        return fused_topk_bias(
+            hidden_states=hidden_states,
+            gating_output=router_logits,
+            scoring_func="sigmoid",
+            e_score_correction_bias=e_score_correction_bias,
+            topk=self.top_k,
+            renormalize=True,
+            routed_scaling_factor=routed_scaling_factor,
+        )
+
     def route_and_forward(
         self,
         hidden_states: torch.Tensor,
@@ -215,14 +257,11 @@ class MiniMaxM3MegaMoEExperts(DeepGemmMegaMoEExperts):
                 hidden_states_staged=staged,
                 routing=routing,
             )
-        topk_weights, topk_ids = fused_topk_bias(
-            hidden_states=hidden_states,
-            gating_output=router_logits,
-            scoring_func="sigmoid",
-            e_score_correction_bias=e_score_correction_bias,
-            topk=self.top_k,
-            renormalize=True,
-            routed_scaling_factor=routed_scaling_factor,
+        topk_weights, topk_ids = self.route(
+            hidden_states,
+            router_logits,
+            e_score_correction_bias,
+            routed_scaling_factor,
         )
         return self(
             hidden_states,

@@ -492,3 +492,77 @@ def test_mega_moe_fused_routing_runs_and_changes_no_output_byte(
     if capture:
         assert len(captured) == 2
         assert torch.equal(captured[1], captured[0])
+
+
+@pytest.mark.parametrize("num_tokens", [1, 45, 200])
+def test_mega_moe_pdl_router_top_k_changes_no_output_byte(
+    dist_init, monkeypatch, num_tokens
+):
+    """On SM107 the MegaMoE router's top-k runs the PDL copy of topkGating by
+    default (VLLM_MINIMAX_M3_DEP_TOPK_PDL) at MiniMax-M3.1's 128 experts; the
+    block output is the stock kernel's."""
+    from vllm.models.minimax_m3.nvidia.ops import pdl_topk
+
+    if not current_platform.is_device_capability((10, 7)):
+        pytest.skip("the PDL router top-k runs on SM107 only")
+    torch.manual_seed(0)
+    moe, config = _m31_router_block()
+    x = torch.randn(num_tokens, config.hidden_size, device="cuda").to(torch.bfloat16)
+    pdl_calls: list[int] = []
+    pdl_topk_sigmoid = pdl_topk.pdl_topk_sigmoid
+
+    def spy(*args, **kwargs):
+        pdl_calls.append(num_tokens)
+        return pdl_topk_sigmoid(*args, **kwargs)
+
+    monkeypatch.setattr(pdl_topk, "pdl_topk_sigmoid", spy)
+    outputs = []
+    for enabled in ("0", "1"):
+        monkeypatch.setenv("VLLM_MINIMAX_M3_DEP_TOPK_PDL", enabled)
+        outputs.append(_route_and_forward(moe, x))
+    # Only the default (=1) run took the PDL kernel.
+    assert pdl_calls == [num_tokens]
+    assert torch.equal(outputs[0], outputs[1])
+
+
+def test_mega_moe_router_top_k_falls_back_when_the_pdl_op_cannot_build(
+    monkeypatch,
+):
+    """The PDL top-k is on by default on SM107 and JIT-built with nvcc on first
+    use. Where that build fails (no CUDA toolkit in the image, say), the
+    router runs the stock fused_topk_bias, and the build is not retried."""
+    from vllm.models.minimax_m3.nvidia import mega_moe
+    from vllm.models.minimax_m3.nvidia.ops import pdl_topk
+
+    builds: list[int] = []
+
+    def failing_build() -> None:
+        builds.append(1)
+        raise RuntimeError("Error building extension: nvcc: not found")
+
+    monkeypatch.setattr(pdl_topk, "_loaded", False)
+    monkeypatch.setattr(pdl_topk, "_load_error", None)
+    monkeypatch.setattr(pdl_topk, "_ensure_loaded", failing_build)
+    monkeypatch.setattr(
+        current_platform, "is_device_capability", lambda *args, **kwargs: True
+    )
+    monkeypatch.setenv("VLLM_MINIMAX_M3_DEP_TOPK_PDL", "1")
+    stock: list[dict] = []
+
+    def fused_topk_bias(**kwargs):
+        stock.append(kwargs)
+        return "weights", "ids"
+
+    monkeypatch.setattr(mega_moe, "fused_topk_bias", fused_topk_bias)
+    experts = SimpleNamespace(top_k=8)
+    logits = torch.zeros(3, 128)
+    for _ in range(2):
+        assert mega_moe.MiniMaxM3MegaMoEExperts.route(
+            experts,  # type: ignore[arg-type]
+            torch.zeros(3, 16),
+            logits,
+            torch.zeros(128),
+            2.5,
+        ) == ("weights", "ids")
+    assert builds == [1]
+    assert len(stock) == 2 and stock[0]["gating_output"] is logits
