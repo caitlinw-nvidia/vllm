@@ -132,6 +132,7 @@ from vllm.v1.kv_cache_interface import (
 
 from .low_batch_decode import low_batch_decode_config
 from .mega_moe import (
+    MEGA_MOE_FC2_INPUT_SCALE,
     MiniMaxM3MegaMoEExperts,
     mega_moe_expert_params_mapping,
     redirect_fused_shared_experts,
@@ -698,6 +699,10 @@ class MiniMaxM3MoE(nn.Module):
             # scale; their ``input_global_scale`` is a 1.0 placeholder that
             # the quantization config cannot tell from a calibrated scale.
             qat_activation_key=kNvfp4DynamicToken,
+            # The same QAT quantizes the FC2 input with a fixed global scale;
+            # the checkpoint's `w2.input_global_scale` is a 1.0 placeholder.
+            # Read only by mode Q (VLLM_NVFP4_MOE_STATIC_FC2_SCALE=1).
+            qat_fc2_input_scale=MEGA_MOE_FC2_INPUT_SCALE,
             shared_experts=self.shared_experts,
             quant_config=quant_config,
             reduce_results=reduce_results,
