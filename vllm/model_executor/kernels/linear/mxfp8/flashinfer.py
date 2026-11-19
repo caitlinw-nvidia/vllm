@@ -23,6 +23,7 @@ from vllm.utils import flashinfer as vllm_flashinfer
 from vllm.utils.flashinfer import has_flashinfer, has_flashinfer_cutedsl
 from vllm.utils.math_utils import round_up
 
+from .cublaslt import cublaslt_active, cublaslt_layout_ok
 from .Mxfp8LinearKernel import Mxfp8LinearKernel, Mxfp8LinearLayerConfig
 
 logger = init_logger(__name__)
@@ -163,6 +164,22 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
 
     supports_pre_processed_weights = True
 
+    def __init__(self, c: Mxfp8LinearLayerConfig) -> None:
+        super().__init__(c)
+        # Opt-in runtime M-dispatch to cuBLASLt (VLLM_MXFP8_CUBLASLT_MIN_M,
+        # default 0 = off). Same class, same weight layout: models that check
+        # for this kernel (fused epilogues reading its weight) are unaffected.
+        from .cublaslt import cublaslt_min_m, register_op
+
+        self.cublaslt_min_m = cublaslt_min_m()
+        if self.cublaslt_min_m > 0:
+            register_op()
+            logger.info_once(
+                "MXFP8 GEMM: cuBLASLt for M >= %d, CuTe-DSL below "
+                "(VLLM_MXFP8_CUBLASLT_MIN_M).",
+                self.cublaslt_min_m,
+            )
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -227,14 +244,31 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
                 x.view(-1, K), is_sf_swizzled_layout=True
             )
 
-        output = vllm_flashinfer.mm_mxfp8(
-            input_mxfp8,
-            weight,
-            input_scale,
-            weight_scale,
-            out_dtype=out_dtype,
-            backend="cute-dsl",
-        )
+        if (
+            self.cublaslt_min_m > 0
+            and cublaslt_active()
+            and out_dtype == torch.bfloat16
+            and cublaslt_layout_ok(weight, weight_scale)
+        ):
+            # BF16 or pre-quantized MXFP8 input (a fused norm may hand the
+            # layer its MXFP8 input): M is compared at runtime in the op.
+            output = torch.ops.vllm.mxfp8_m_dispatch_mm(
+                input_mxfp8,
+                input_scale,
+                weight,
+                weight_scale,
+                out_dtype,
+                self.cublaslt_min_m,
+            )
+        else:
+            output = vllm_flashinfer.mm_mxfp8(
+                input_mxfp8,
+                weight,
+                input_scale,
+                weight_scale,
+                out_dtype=out_dtype,
+                backend="cute-dsl",
+            )
         if padded_n != N:
             output = output[:, :N].contiguous()
 

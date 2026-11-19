@@ -247,6 +247,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_MEMSET_OVERLAP: bool = True
     VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS: bool = False
     VLLM_NVFP4_PER_TOKEN_QUANT_SKIP_ZERO_FILL: bool = False
+    VLLM_MXFP8_CUBLASLT_MIN_M: int = 0
     VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR: str | None = None
     VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS: list[str] | None = None
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
@@ -1929,6 +1930,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # empty and call the out-variant, skipping the scale-factor zero fill.
     "VLLM_NVFP4_PER_TOKEN_QUANT_SKIP_ZERO_FILL": lambda: (
         os.getenv("VLLM_NVFP4_PER_TOKEN_QUANT_SKIP_ZERO_FILL", "0") == "1"
+    ),
+    # FlashInferCutedslMxfp8LinearKernel: route GEMMs with M >= this many
+    # tokens to cuBLASLt's MXFP8 GEMM (torch._scaled_mm). 0 = off.
+    "VLLM_MXFP8_CUBLASLT_MIN_M": lambda: int(
+        os.getenv("VLLM_MXFP8_CUBLASLT_MIN_M", "0") or "0"
     ),
     # Control the cache sized used by the xgrammar compiler. The default
     # of 512 MB should be enough for roughly 1000 JSON schemas.
