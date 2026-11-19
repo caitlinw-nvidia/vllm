@@ -146,6 +146,7 @@ if TYPE_CHECKING:
     from .low_batch_decode.attention import LowBatchAttention
     from .low_batch_decode.moe import LowBatchFfn
     from .low_batch_decode.runtime.decode import LowBatchDecode
+    from .ops.pdl_mxfp8_gemm import PdlQkvMxfp8Gemm
     from .sparse_attention_msa import MiniMaxM3SparseMSANvfp4Impl
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
 
@@ -243,6 +244,34 @@ def _supports_qkv_fused_epilogue(attn: "MiniMaxM3SparseAttention") -> bool:
         and attn.rotary_emb.rotary_dim == 64
         and attn.hidden_size % 128 == 0
     )
+
+
+def _make_dep_qkv_pdl_gemm(
+    qkv_proj: nn.Module, tp_size: int
+) -> "PdlQkvMxfp8Gemm | None":
+    """The PDL-launched qkv GEMM for attention at TP 1 (DP attention) on the
+    SM107 CuTe-DSL MXFP8 linear when VLLM_MINIMAX_M3_DEP_QKV_PDL_PREFETCH > 0, else
+    None. Unset (-1), it is 0.25 with the MegaMoE backend (where it was
+    validated) and off otherwise."""
+    frac = envs.VLLM_MINIMAX_M3_DEP_QKV_PDL_PREFETCH
+    if frac < 0:
+        moe_backend = get_current_vllm_config().kernel_config.moe_backend
+        frac = 0.25 if moe_backend == "deep_gemm_mega_moe" else 0.0
+    if frac <= 0 or tp_size != 1:
+        return None
+    from vllm.model_executor.kernels.linear.mxfp8.flashinfer import (
+        FlashInferCutedslMxfp8LinearKernel,
+    )
+
+    kernel = getattr(qkv_proj.quant_method, "kernel", None)
+    if not (
+        isinstance(kernel, FlashInferCutedslMxfp8LinearKernel)
+        and current_platform.is_device_capability((10, 7))
+    ):
+        return None
+    from vllm.models.minimax_m3.nvidia.ops.pdl_mxfp8_gemm import PdlQkvMxfp8Gemm
+
+    return PdlQkvMxfp8Gemm(qkv_proj, frac)
 
 
 def _use_dep_fused_input_norm(
@@ -946,6 +975,10 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
     `index_{v,o}_proj` are never created.
     """
 
+    # The PDL-launched qkv GEMM (_make_dep_qkv_pdl_gemm); None, or a call it
+    # declines, runs qkv_proj.
+    qkv_pdl_gemm: "PdlQkvMxfp8Gemm | None" = None
+
     def __init__(
         self,
         config: PreTrainedConfig,
@@ -1125,6 +1158,7 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self.qkv_fused_epilogue_small_m = _qkv_fused_epilogue_small_m(
             self.use_qkv_fused_epilogue
         )
+        self.qkv_pdl_gemm = _make_dep_qkv_pdl_gemm(self.qkv_proj, tp_size)
         if self.use_qkv_fused_epilogue:
             from vllm.models.minimax_m3.nvidia.ops.qkv_index_fused_epilogue import (
                 register_qkv_index_fused_epilogue_warmup,
@@ -1333,7 +1367,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             )
         if not fused:
             # Single fused projection emitting [q | k | v | index_q | index_k].
-            qkv, _ = self.qkv_proj(hidden_states)
+            qkv = None
+            if self.qkv_pdl_gemm is not None:
+                qkv = self.qkv_pdl_gemm(hidden_states)
+            if qkv is None:
+                qkv, _ = self.qkv_proj(hidden_states)
         q = self._allocate_query(num_tokens, dtype, device)
         q_is_fp8 = q.dtype == torch.float8_e4m3fn
         # index_q is e4m3 for the fp8 and nvfp4 index caches, else bf16; the

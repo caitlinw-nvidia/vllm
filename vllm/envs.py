@@ -258,6 +258,7 @@ if TYPE_CHECKING:
     VLLM_MINIMAX_M3_INDEXER_SCORE_BUFFER_MB: int = 0
     VLLM_MINIMAX_M3_DEP_FUSED_NORM: bool | None = None
     VLLM_MINIMAX_M3_DEP_FUSED_NORM_CHECK: bool = False
+    VLLM_MINIMAX_M3_DEP_QKV_PDL_PREFETCH: float = -1.0
     VLLM_MINIMAX_M3_DEP_QKV_PDL_OVER_CUBLASLT: bool = True
     VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR: str | None = None
     VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS: list[str] | None = None
@@ -2003,6 +2004,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # chain and log any byte that differs.
     "VLLM_MINIMAX_M3_DEP_FUSED_NORM_CHECK": lambda: bool(
         int(os.getenv("VLLM_MINIMAX_M3_DEP_FUSED_NORM_CHECK", "0"))
+    ),
+    # MiniMax-M3 with attention at TP 1 on SM107: run the qkv MXFP8 GEMM
+    # PDL-launched, L2-prefetching this fraction of its weight before
+    # griddepcontrol.wait. 0 = off. Unset (-1): 0.25 with MegaMoE, else off.
+    "VLLM_MINIMAX_M3_DEP_QKV_PDL_PREFETCH": lambda: float(
+        os.getenv("VLLM_MINIMAX_M3_DEP_QKV_PDL_PREFETCH", "-1") or "-1"
     ),
     # MiniMax-M3 PDL qkv GEMM (VLLM_MINIMAX_M3_DEP_QKV_PDL_PREFETCH > 0): also
     # take the qkv GEMMs VLLM_MXFP8_CUBLASLT_MIN_M sends to cuBLASLt (0 leaves
