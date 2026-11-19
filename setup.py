@@ -1644,6 +1644,8 @@ package_data = {
         "distributed/kv_transfer/kv_connector/v1/hf3fs/utils/*.cpp",
         # Inkling2 TRT-LLM-gen expert GEMM binding (FlashInfer JIT)
         "models/inkling2/nvidia/ops/*.cu",
+        # MiniMax-M3.1 PDL router top-k, JIT-built at first use
+        "models/minimax_m3/nvidia/ops/csrc/*.cu",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
         # numa_utils.py execs NUMA-bound workers through this wrapper (default
