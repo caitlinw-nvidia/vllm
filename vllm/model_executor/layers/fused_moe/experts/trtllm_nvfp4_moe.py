@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from typing import Any
 
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.distributed.localization import get_localized_resources
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -12,6 +14,9 @@ from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEParallelConfig,
     FusedMoEQuantConfig,
     RoutingMethodType,
+)
+from vllm.model_executor.layers.fused_moe.localized_weights import (
+    build_localized_moe_kwargs,
 )
 from vllm.model_executor.layers.fused_moe.moe_output import (
     UnfinalizedMoEOutput,
@@ -38,6 +43,14 @@ from vllm.platforms import current_platform
 from vllm.utils.flashinfer import has_flashinfer_trtllm_fused_moe
 
 logger = init_logger(__name__)
+
+# FlashInfer TRT-LLM localized_weights key -> layer shard name.
+TRTLLM_LOCALIZED_WEIGHT_KEYS = {
+    "gemm1_weights": "w13_weight",
+    "gemm1_weights_scale": "w13_weight_scale",
+    "gemm2_weights": "w2_weight",
+    "gemm2_weights_scale": "w2_weight_scale",
+}
 
 
 class TrtLlmNvFp4ExpertsBase:
@@ -74,6 +87,7 @@ class TrtLlmNvFp4ExpertsBase:
         moe_config: FusedMoEConfig,
         quant_config: FusedMoEQuantConfig,
         per_token_activation: bool = False,
+        static_fc2_input_scale: bool = False,
     ):
         self.moe_config = moe_config
         self.quant_config = quant_config
@@ -82,6 +96,13 @@ class TrtLlmNvFp4ExpertsBase:
         self.per_token_activation = per_token_activation
         if per_token_activation and moe_config.activation == MoEActivation.SWIGLUSTEP:
             raise ValueError("SWIGLUSTEP requires per-tensor NVFP4 activation scales")
+        # Mode Q: FC1 per token, FC2 input at the static a2 scale folded into
+        # g1_scale_c / g2_alphas, so FlashInfer skips the per-token requant.
+        assert per_token_activation or not static_fc2_input_scale
+        self.static_fc2_input_scale = static_fc2_input_scale
+        self._fc2_mode_kwargs: dict[str, Any] = (
+            {"per_token_scale_gemm2": False} if static_fc2_input_scale else {}
+        )
 
         self.routing_method_type = self.moe_config.routing_method
         self.topk = moe_config.experts_per_token
@@ -169,6 +190,8 @@ class TrtLlmNvFp4ExpertsBase:
             beta,
             clamp,
         )
+        # Spread into every FlashInfer MoE call; empty unless localized.
+        self._localized_kwargs: dict[str, Any] = {}
 
     def _compute_g1_scale_c(self) -> torch.Tensor:
         assert self.quant_config.g1_alphas is not None
@@ -222,6 +245,16 @@ class TrtLlmNvFp4ExpertsBase:
         if self.gemm1_alpha is not None:
             replace_parameter(layer, "gemm1_alpha", self.gemm1_alpha)
             self.gemm1_alpha = layer.gemm1_alpha
+
+        self._localized_kwargs = build_localized_moe_kwargs(
+            layer,
+            get_localized_resources(),
+            weight_keys=TRTLLM_LOCALIZED_WEIGHT_KEYS,
+            per_domain_sm_count=True,
+            autotune_use_cuda_graph=self.moe_config.max_capture_size > 0,
+            # Finalize writes every output element; remainder SMs stay unused.
+            use_memset_stream=False,
+        )
 
     @staticmethod
     def _supports_current_device() -> bool:
@@ -320,8 +353,11 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
         moe_config: FusedMoEConfig,
         quant_config: FusedMoEQuantConfig,
         per_token_activation: bool = False,
+        static_fc2_input_scale: bool = False,
     ):
-        super().__init__(moe_config, quant_config, per_token_activation)
+        super().__init__(
+            moe_config, quant_config, per_token_activation, static_fc2_input_scale
+        )
         # Each launch permutes into its own buffer, so a chunked call finalizes.
         moe_config.limit_deferred_moe_finalize(self._get_chunk_size())
 
@@ -420,6 +456,8 @@ class TrtLlmNvFp4ExpertsModular(TrtLlmNvFp4ExpertsBase, mk.FusedMoEExpertsModula
             tune_max_num_tokens=min(
                 fi_moe_largest_bucket(self.moe_config), self._get_chunk_size()
             ),
+            **self._fc2_mode_kwargs,
+            **self._localized_kwargs,
         )
         if defer:
             self._run_post_gemm2_hook(
@@ -513,7 +551,8 @@ class TrtLlmNvFp4ExpertsMonolithic(
     """Monolithic version of the kernel (router + experts)."""
 
     def supports_routing_replay_capture(self) -> bool:
-        return True
+        # The localized kernel cannot write routing replay output.
+        return not self._localized_kwargs
 
     @staticmethod
     def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
@@ -631,6 +670,8 @@ class TrtLlmNvFp4ExpertsMonolithic(
             per_token_scale=per_token_scale,
             tune_max_num_tokens=fi_moe_largest_bucket(self.moe_config),
             routing_replay_out=routing_replay_out,
+            **self._fc2_mode_kwargs,
+            **self._localized_kwargs,
         )
         routed_output = convert_flashinfer_moe_output(
             flashinfer_output,

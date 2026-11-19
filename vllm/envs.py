@@ -250,6 +250,11 @@ if TYPE_CHECKING:
     VLLM_MOE_LOCALIZE_BACKFILL: bool = False
     VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_MEMSET_OVERLAP: bool = True
     VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS: bool = False
+    # Localized TRT-LLM NVFP4 MoE: its own names, read only with
+    # VLLM_USE_LOCALITY_DOMAINS=1.
+    VLLM_MOE_LOCALIZE_MEMSET_OVERLAP: bool = True
+    VLLM_MOE_LOCALIZE_FREE_FULL_WEIGHTS: bool = False
+    VLLM_NVFP4_MOE_STATIC_FC2_SCALE: bool = False
     VLLM_NVFP4_PER_TOKEN_QUANT_SKIP_ZERO_FILL: bool = False
     VLLM_MXFP8_CUBLASLT_MIN_M: int = 0
     VLLM_MINIMAX_M3_SCORER_ONE_WAVE: bool = False
@@ -1962,6 +1967,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fallback. EPLB uses the registered shards instead of the originals.
     "VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS": lambda: bool(
         int(os.getenv("VLLM_FLASHINFER_CUTEDSL_MOE_LOCALIZE_FREE_FULL_WEIGHTS", "0"))
+    ),
+    # Localized FlashInfer TRT-LLM NVFP4 MoE (VLLM_USE_LOCALITY_DOMAINS=1):
+    # overlap the output memset with FC1 on the auxiliary stream.
+    "VLLM_MOE_LOCALIZE_MEMSET_OVERLAP": lambda: bool(
+        int(os.getenv("VLLM_MOE_LOCALIZE_MEMSET_OVERLAP", "1"))
+    ),
+    # Localized FlashInfer TRT-LLM NVFP4 MoE (VLLM_USE_LOCALITY_DOMAINS=1):
+    # release the full-width weight storage after sharding, disabling the
+    # full-width fallback. EPLB uses the registered shards instead.
+    "VLLM_MOE_LOCALIZE_FREE_FULL_WEIGHTS": lambda: bool(
+        int(os.getenv("VLLM_MOE_LOCALIZE_FREE_FULL_WEIGHTS", "0"))
+    ),
+    # NVFP4 MoE with per-token activations on FlashInfer TRT-LLM (mode Q):
+    # quantize the FC2 input with the static scale the model declares
+    # (qat_fc2_input_scale) instead of per token; FC1 stays per token. Read
+    # only with VLLM_USE_LOCALITY_DOMAINS=1.
+    "VLLM_NVFP4_MOE_STATIC_FC2_SCALE": lambda: bool(
+        int(os.getenv("VLLM_NVFP4_MOE_STATIC_FC2_SCALE", "0"))
     ),
     # Per-token NVFP4 activation quantize (FlashInfer): allocate the outputs
     # empty and call the out-variant, skipping the scale-factor zero fill.

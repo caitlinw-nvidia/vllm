@@ -335,6 +335,8 @@ def convert_to_nvfp4_moe_kernel_format(
     use_a16: bool = False,
     trtllm_hidden_alignment: int = 256,
     csf_scales: bool = False,
+    per_token_activation: bool = False,
+    static_fc2_input_scale: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -421,6 +423,8 @@ def convert_to_nvfp4_moe_kernel_format(
             a2_scale=a2_scale,
             is_act_and_mul=is_act_and_mul,
             trtllm_hidden_alignment=trtllm_hidden_alignment,
+            per_token_activation=per_token_activation,
+            static_fc2_input_scale=static_fc2_input_scale,
         )
     elif nvfp4_backend == NvFp4MoeBackend.HUMMING:
         from vllm.model_executor.layers.quantization.utils.humming import (
@@ -621,6 +625,7 @@ def make_nvfp4_moe_kernel(
     routing_tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     per_token_activation: bool = False,
     csf_scales: bool = False,
+    static_fc2_input_scale: bool = False,
 ) -> mk.FusedMoEKernel:
     # Marlin consumes A16 and must not receive per-token A4 metadata.
     if backend == NvFp4MoeBackend.MARLIN and moe_quant_config.use_nvfp4_w4a16:
@@ -638,6 +643,14 @@ def make_nvfp4_moe_kernel(
                 f"{backend.value}."
             )
         extra_kwargs["per_token_activation"] = True
+        if static_fc2_input_scale:
+            # Only TRT-LLM can keep FC1 per token while FC2 reads a static scale.
+            if backend != NvFp4MoeBackend.FLASHINFER_TRTLLM:
+                raise ValueError(
+                    "A static FC2 input scale with per-token FC1 is not "
+                    f"supported by {backend.value}."
+                )
+            extra_kwargs["static_fc2_input_scale"] = True
     if csf_scales:
         extra_kwargs["csf_scales"] = True
 

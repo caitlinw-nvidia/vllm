@@ -5,6 +5,7 @@ from collections.abc import Iterator
 
 import torch
 
+import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoeWeightScaleSupported,
@@ -28,6 +29,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
     CompressedTensorsMoEMethod,
 )
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
+    has_flashinfer_trtllm_static_fc2_scale,
     trtllm_nvfp4_hidden_alignment,
 )
 from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
@@ -87,6 +89,44 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
         self.use_global_sf = is_global_sf_supported_for_nvfp4_backend(
             self.nvfp4_backend
         )
+        self.static_fc2_input_scale = self._use_static_fc2_input_scale()
+
+    def _use_static_fc2_input_scale(self) -> bool:
+        """Whether to run mode Q: per-token FC1 with the QAT's static FC2 scale.
+
+        Off by default, which keeps the per-token FC2 requantization (mode F).
+        Mode Q belongs to the locality-domain MoE, so it also needs
+        VLLM_USE_LOCALITY_DOMAINS=1: with that unset this path is main's.
+        """
+        if not (self.per_token_activation and envs.VLLM_NVFP4_MOE_STATIC_FC2_SCALE):
+            return False
+        if not envs.VLLM_USE_LOCALITY_DOMAINS:
+            logger.warning_once(
+                "VLLM_NVFP4_MOE_STATIC_FC2_SCALE=1 ignored: mode Q is part of the "
+                "locality-domain MoE and needs VLLM_USE_LOCALITY_DOMAINS=1."
+            )
+            return False
+        if self.moe.qat_fc2_input_scale is None:
+            logger.warning_once(
+                "VLLM_NVFP4_MOE_STATIC_FC2_SCALE=1 ignored: the model declares "
+                "no static FC2 input scale (qat_fc2_input_scale)."
+            )
+            return False
+        if self.nvfp4_backend != NvFp4MoeBackend.FLASHINFER_TRTLLM:
+            raise ValueError(
+                "VLLM_NVFP4_MOE_STATIC_FC2_SCALE=1 requires the FlashInfer "
+                f"TRT-LLM NVFP4 MoE backend, got {self.nvfp4_backend.value}."
+            )
+        if not has_flashinfer_trtllm_static_fc2_scale():
+            raise ValueError(
+                "VLLM_NVFP4_MOE_STATIC_FC2_SCALE=1 requires a FlashInfer whose "
+                "TRT-LLM NVFP4 MoE ops take per_token_scale_gemm2."
+            )
+        logger.info_once(
+            "NVFP4 MoE mode Q: per-token FC1 input, static FC2 input scale %g",
+            self.moe.qat_fc2_input_scale,
+        )
+        return True
 
     @property
     def supports_eplb(self) -> bool:
@@ -246,6 +286,10 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
             # requantizes the FC2 input per token: static scales are neutral.
             a13_scale = torch.ones_like(a13_scale)
             a2_scale = torch.ones_like(a2_scale)
+            if self.static_fc2_input_scale:
+                # Mode Q: FC2 reads the QAT scale, folded into g1_scale_c/g2_alphas.
+                assert self.moe.qat_fc2_input_scale is not None
+                a2_scale.fill_(self.moe.qat_fc2_input_scale)
 
         # Shuffle weights into the NvFp4 kernel format.
         (
@@ -274,6 +318,9 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
                 per_token_activation=self.per_token_activation,
                 is_act_and_mul=self.moe.is_act_and_mul,
             ),
+            # Localization admission must see per-token layers to keep them full width.
+            per_token_activation=self.per_token_activation,
+            static_fc2_input_scale=self.static_fc2_input_scale,
         )
 
         replace_parameter(layer, "w13_weight", w13)
@@ -295,6 +342,7 @@ class CompressedTensorsW4A4Nvfp4MoEMethod(CompressedTensorsMoEMethod):
             backend=self.nvfp4_backend,
             routing_tables=layer._expert_routing_tables(),
             per_token_activation=self.per_token_activation,
+            static_fc2_input_scale=self.static_fc2_input_scale,
         )
         self.moe_kernel.fused_experts.keep_constants(layer)
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)

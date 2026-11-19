@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Utility helpers for NVFP4 + FlashInfer fused-MoE path."""
 
+import contextlib
+import inspect
 from typing import TYPE_CHECKING
 
 import torch
@@ -9,9 +11,16 @@ import torch
 import vllm.envs as envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.localized_weights import (
+    localized_moe_ineligibility,
+    log_not_localized,
+    register_localized_shards,
+    release_full_weights,
+)
 from vllm.model_executor.layers.quantization.utils.flashinfer_utils import (
     align_fp4_moe_hidden_dim_for_fi,
     align_fp4_moe_weights_for_fi,
+    has_flashinfer_trtllm_static_fc2_scale,
 )
 from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
     swizzle_blockscale,
@@ -22,6 +31,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.model_executor.utils import replace_parameter
 
 if TYPE_CHECKING:
+    from vllm.distributed.localization import LocalizedResources
     from vllm.model_executor.layers.fused_moe import RoutedExperts
     from vllm.model_executor.layers.fused_moe.oracle.nvfp4 import (
         NvFp4MoeBackend,
@@ -251,9 +261,20 @@ def prepare_nvfp4_moe_layer_for_flashinfer_cutedsl(
         w13_scale = interleave_linear_and_gate(w13_scale, group_size=64, dim=1)
 
     # Shard after interleaving and before scale swizzling.
-    from vllm.distributed.localization import get_localized_resources
+    from vllm.distributed.localization import (
+        get_localized_resources,
+        localized_moe_unsupported_reason,
+    )
 
     _localized_resources = get_localized_resources()
+    if _localized_resources is not None:
+        # The locality-domain resources also serve the TRT-LLM backend, which
+        # needs neither API, so their init no longer checks them: an
+        # unsupported stack keeps this layer full width here instead.
+        reason = localized_moe_unsupported_reason()
+        if reason is not None:
+            log_not_localized("FlashInfer CuTeDSL NVFP4", reason)
+            _localized_resources = None
     # FlashInfer's localized half-GEMM requires a gated activation.
     if _localized_resources is not None and layer.activation.is_gated:
         layer.localized_shards = _shard_nvfp4_moe_weights_per_die(
@@ -441,6 +462,238 @@ def prepare_static_weights_for_trtllm_fp4_moe(
     )
 
 
+def shuffle_trtllm_fp4_moe_gemm(
+    weights: torch.Tensor,
+    scales: torch.Tensor,
+    num_rows: int,
+    k: int,
+    *,
+    is_gemm1: bool,
+    is_gated_activation: bool = False,
+    permute_indices_cache: dict[tuple[object, ...], torch.Tensor] | None = None,
+    mem_pool: "torch.cuda.MemPool | None" = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Shuffle one [E, num_rows, k // 2] NVFP4 GEMM into the TRT-LLM layout.
+
+    Used by the locality-domain shards only; it applies the per-expert
+    permutes and scale interleave of prepare_static_weights_for_trtllm_fp4_moe
+    to one GEMM, so a shard holds the same bytes as the matching rows of the
+    full-width shuffle.
+
+    Returns the shuffled weights and the interleaved block scales viewed as
+    [E, num_rows, k // 16] fp8. With `mem_pool`, only the two outputs are
+    allocated in that pool.
+    """
+    from flashinfer import nvfp4_block_scale_interleave
+    from flashinfer.fused_moe.core import (
+        _maybe_get_cached_w3_w1_permute_indices,
+        get_w2_permute_indices_with_cache,
+    )
+
+    if permute_indices_cache is None:
+        permute_indices_cache = {}
+    epilogue_tile_m = 128  # FIXME: this depends on the kernel internals
+    num_experts = weights.size(0)
+    weights_fp4 = weights.view(torch.float8_e4m3fn).reshape(
+        num_experts, num_rows, k // 2
+    )
+    scales_fp4 = scales.view(torch.float8_e4m3fn).reshape(
+        num_experts, num_rows, k // 16
+    )
+
+    if is_gemm1:
+        weight_indices = _maybe_get_cached_w3_w1_permute_indices(
+            permute_indices_cache,
+            weights_fp4[0].view(torch.uint8),
+            epilogue_tile_m,
+            is_gated_act_gemm=is_gated_activation,
+        )
+        scale_indices = _maybe_get_cached_w3_w1_permute_indices(
+            permute_indices_cache,
+            scales_fp4[0].view(torch.uint8),
+            epilogue_tile_m,
+            num_elts_per_sf=16,
+            is_gated_act_gemm=is_gated_activation,
+        )
+    else:
+        weight_indices = get_w2_permute_indices_with_cache(
+            permute_indices_cache,
+            weights_fp4[0].view(torch.uint8),
+            epilogue_tile_m,
+        )
+        scale_indices = get_w2_permute_indices_with_cache(
+            permute_indices_cache,
+            scales_fp4[0].view(torch.uint8),
+            epilogue_tile_m,
+            num_elts_per_sf=16,
+        )
+
+    with (
+        torch.cuda.use_mem_pool(mem_pool)
+        if mem_pool is not None
+        else contextlib.nullcontext()
+    ):
+        weights_shuffled = torch.empty_like(weights_fp4, dtype=torch.uint8)
+        scales_shuffled = torch.empty_like(scales_fp4)
+    scale_scratch = torch.empty_like(scales_fp4[0], dtype=torch.uint8)
+    for expert_id in range(num_experts):
+        torch.index_select(
+            weights_fp4[expert_id].view(torch.uint8),
+            0,
+            weight_indices,
+            out=weights_shuffled[expert_id],
+        )
+        torch.index_select(
+            scales_fp4[expert_id].view(torch.uint8),
+            0,
+            scale_indices,
+            out=scale_scratch,
+        )
+        scales_shuffled[expert_id].view(torch.uint8).reshape(-1).copy_(
+            nvfp4_block_scale_interleave(scale_scratch)
+        )
+    return weights_shuffled, scales_shuffled
+
+
+# Keyword arguments the localized TRT-LLM MoE call passes
+# (build_localized_moe_kwargs without a memset stream).
+TRTLLM_LOCALIZED_MOE_KWARGS = (
+    "localized_weights",
+    "localized_streams",
+    "localized_sm_count",
+    "localized_allow_nonlocalized",
+    "autotune_use_cuda_graph",
+)
+
+# Every shard's rows stay a multiple of the TRT-LLM 128-row shuffle tile.
+_TRTLLM_LOCALIZED_ROW_TILE = 128
+
+
+def split_nvfp4_moe_weights_per_domain(
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+    partition: int,
+    num_partitions: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Slice one partition out of logical [up | gate] w13 and w2 weights.
+
+    FC1 keeps matching up/gate channel pairs; FC2 keeps its partition's output
+    rows and the full intermediate K.
+    """
+    intermediate = w13.size(1) // 2
+    assert w13.size(1) == w13_scale.size(1) == 2 * intermediate
+    assert w2.size(1) == w2_scale.size(1)
+    assert intermediate % num_partitions == 0 and w2.size(1) % num_partitions == 0
+    channels = intermediate // num_partitions
+    rows = w2.size(1) // num_partitions
+    up = slice(partition * channels, (partition + 1) * channels)
+    gate = slice(intermediate + up.start, intermediate + up.stop)
+    fc2 = slice(partition * rows, (partition + 1) * rows)
+    return (
+        torch.cat((w13[:, up], w13[:, gate]), dim=1),
+        torch.cat((w13_scale[:, up], w13_scale[:, gate]), dim=1),
+        w2[:, fc2].contiguous(),
+        w2_scale[:, fc2].contiguous(),
+    )
+
+
+def flashinfer_ops_accept(kwarg: str, *op_names: str) -> bool:
+    """Whether every named `flashinfer` op takes `kwarg`."""
+    try:
+        import flashinfer
+    except Exception:
+        return False
+    ops = [
+        getattr(flashinfer, name, None) or getattr(flashinfer.fused_moe, name, None)
+        for name in op_names
+    ]
+    return all(
+        op is not None and kwarg in inspect.signature(op).parameters for op in ops
+    )
+
+
+def _trtllm_localized_ineligibility(
+    w13: torch.Tensor, w2: torch.Tensor, num_split: int, static_fc2_input_scale: bool
+) -> str | None:
+    """TRT-LLM specific reasons a layer cannot be localized."""
+    hidden, intermediate = w2.size(1), w13.size(1) // 2
+    align = _TRTLLM_LOCALIZED_ROW_TILE * num_split
+    if hidden % align or intermediate % align:
+        return f"H={hidden} and I={intermediate} must be multiples of {align}"
+    missing = [
+        kwarg
+        for kwarg in TRTLLM_LOCALIZED_MOE_KWARGS
+        if not flashinfer_ops_accept(
+            kwarg, "trtllm_fp4_block_scale_moe", "trtllm_fp4_block_scale_routed_moe"
+        )
+    ]
+    if missing:
+        return "the installed FlashInfer's TRT-LLM MoE ops do not take " + ", ".join(
+            missing
+        )
+    if static_fc2_input_scale and not has_flashinfer_trtllm_static_fc2_scale():
+        return "the installed FlashInfer has no per_token_scale_gemm2"
+    return None
+
+
+def shard_trtllm_nvfp4_moe_weights_per_domain(
+    layer: "RoutedExperts",
+    res: "LocalizedResources",
+    w13: torch.Tensor,
+    w13_scale: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scale: torch.Tensor,
+) -> None:
+    """Cut, shuffle into each domain's pool and register per-domain shards.
+
+    Shards are cut from the logical (unshuffled) weights and shuffled one GEMM
+    at a time, which yields the same bytes as row slices of the full shuffle.
+    """
+    if envs.VLLM_MOE_LOCALIZE_FREE_FULL_WEIGHTS and not getattr(
+        layer, "localized_shards", None
+    ):
+        # Domain pools cannot reuse blocks the default pool still caches.
+        torch.accelerator.empty_cache()
+    hidden_size = w13.size(2) * 2
+    intermediate_size = w2.size(2) * 2
+    permute_indices_cache: dict[tuple[object, ...], torch.Tensor] = {}
+    new_shards = []
+    for p in range(res.num_split):
+        w13_p, w13_scale_p, w2_p, w2_scale_p = split_nvfp4_moe_weights_per_domain(
+            w13, w13_scale, w2, w2_scale, p, res.num_split
+        )
+        fc1, fc1_scale = shuffle_trtllm_fp4_moe_gemm(
+            w13_p,
+            w13_scale_p,
+            w13_p.size(1),
+            hidden_size,
+            is_gemm1=True,
+            is_gated_activation=True,
+            permute_indices_cache=permute_indices_cache,
+            mem_pool=res.pools[p],
+        )
+        fc2, fc2_scale = shuffle_trtllm_fp4_moe_gemm(
+            w2_p,
+            w2_scale_p,
+            w2_p.size(1),
+            intermediate_size,
+            is_gemm1=False,
+            permute_indices_cache=permute_indices_cache,
+            mem_pool=res.pools[p],
+        )
+        new_shards.append(
+            {
+                "w13_weight": fc1,
+                "w13_weight_scale": fc1_scale,
+                "w2_weight": fc2,
+                "w2_weight_scale": fc2_scale,
+            }
+        )
+    layer.localized_shards = register_localized_shards(layer, new_shards)
+
+
 def prepare_nvfp4_moe_layer_for_fi_or_cutlass(
     backend: "NvFp4MoeBackend",
     layer: "RoutedExperts",
@@ -454,6 +707,8 @@ def prepare_nvfp4_moe_layer_for_fi_or_cutlass(
     a2_scale: torch.Tensor,
     is_act_and_mul: bool,
     trtllm_hidden_alignment: int = 256,
+    per_token_activation: bool = False,
+    static_fc2_input_scale: bool = False,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -532,6 +787,46 @@ def prepare_nvfp4_moe_layer_for_fi_or_cutlass(
             )
         )
         layer.moe_config.intermediate_size_per_partition = padded_intermediate
+
+        from vllm.distributed.localization import get_localized_resources
+
+        res = get_localized_resources()
+        if res is not None:
+            reason = localized_moe_ineligibility(
+                layer,
+                res,
+                per_token_activation=per_token_activation,
+                static_fc2_input_scale=static_fc2_input_scale,
+            ) or _trtllm_localized_ineligibility(
+                w13, w2, res.num_split, static_fc2_input_scale
+            )
+            if reason is not None:
+                log_not_localized("FlashInfer TRT-LLM NVFP4", reason)
+            else:
+                shard_trtllm_nvfp4_moe_weights_per_domain(
+                    layer, res, w13, w13_scale, w2, w2_scale
+                )
+                if envs.VLLM_MOE_LOCALIZE_FREE_FULL_WEIGHTS:
+                    # The full weights skip the shuffle; only shards are read.
+                    release_full_weights(
+                        layer,
+                        {
+                            "w13_weight": w13,
+                            "w13_weight_scale": w13_scale,
+                            "w2_weight": w2,
+                            "w2_weight_scale": w2_scale,
+                        },
+                    )
+                    return (
+                        w13,
+                        w13_scale,
+                        w13_scale_2,
+                        a13_scale,
+                        w2,
+                        w2_scale,
+                        w2_scale_2,
+                        a2_scale,
+                    )
 
         w13, w13_scale, w2, w2_scale = prepare_static_weights_for_trtllm_fp4_moe(
             w13,

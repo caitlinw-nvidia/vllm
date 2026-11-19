@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import functools
+import inspect
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
@@ -37,6 +38,27 @@ def has_flashinfer_swiglustep_activation() -> bool:
     except ImportError:
         return False
     return hasattr(ActivationType, "SwigluStep")
+
+
+def has_flashinfer_trtllm_static_fc2_scale() -> bool:
+    """Whether both TRT-LLM NVFP4 MoE ops take `per_token_scale_gemm2`."""
+    try:
+        from flashinfer import fused_moe
+    except Exception:
+        return False
+    return _trtllm_ops_take_static_fc2_scale(fused_moe)
+
+
+@functools.cache
+def _trtllm_ops_take_static_fc2_scale(fused_moe) -> bool:
+    ops = (
+        getattr(fused_moe, "trtllm_fp4_block_scale_moe", None),
+        getattr(fused_moe, "trtllm_fp4_block_scale_routed_moe", None),
+    )
+    return all(
+        op is not None and "per_token_scale_gemm2" in inspect.signature(op).parameters
+        for op in ops
+    )
 
 
 def activation_to_flashinfer_type(activation: MoEActivation) -> "ActivationType":
