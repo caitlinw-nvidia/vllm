@@ -126,6 +126,13 @@ class AttentionConfig:
     Experimental "local_score_unified" includes mixed-batch decode queries.
     Pure decode and the startup cache layout are unchanged."""
 
+    indexer_cp_kernels: Literal["msa", "cake"] = "msa"
+    """Kernels of the MiniMax M3 MSA indexer with a TP-sharded index cache:
+    its sharded decode and its "local_score" prefill. "msa" runs fmha_sm100
+    and vLLM's CuteDSL/Triton kernels; experimental "cake" runs the Cake
+    kernels vendored in `vllm.third_party.cake_msa_icp`, compiled with NVRTC
+    on first use. Both implement the same contract and cache layout."""
+
     indexer_sparse_logits: bool | None = None
     """DeepSeek V4.1 two-level indexer: score only the candidate blocks with
     DeepGEMM's sparse MQA-logits kernels instead of computing dense logits over

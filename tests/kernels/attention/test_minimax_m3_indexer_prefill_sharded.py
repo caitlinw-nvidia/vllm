@@ -7,6 +7,16 @@ import torch
 from vllm.platforms import current_platform
 
 
+@pytest.fixture(params=["msa", "cake"])
+def cp_kernels(request):
+    """Both providers of the sharded indexer kernels (one contract)."""
+    from vllm.models.minimax_m3.nvidia.ops.index_cp_kernels import (
+        get_sharded_indexer_kernels,
+    )
+
+    return get_sharded_indexer_kernels(request.param)
+
+
 @pytest.mark.skipif(
     not current_platform.is_device_capability_family(100),
     reason="SM100 family required",
@@ -32,15 +42,8 @@ from vllm.platforms import current_platform
 @pytest.mark.parametrize("device_plan", [False, True])
 @torch.inference_mode()
 def test_fmha_prefill_shard_scores(
-    query_lens, prefixes, page_size, tp, initialize, device_plan
+    query_lens, prefixes, page_size, tp, initialize, device_plan, cp_kernels
 ):
-    from vllm.third_party.fmha_sm100.api import (
-        fmha_index_score_sharded,
-        fmha_index_score_sharded_plan,
-        fmha_index_score_sharded_plan_device,
-        sparse_topk_select_prefill,
-    )
-
     from vllm.models.minimax_m3.nvidia.ops.index_prefill import prepare_prefill_window
     from vllm.utils.platform_utils import num_compute_units
 
@@ -60,7 +63,7 @@ def test_fmha_prefill_shard_scores(
     cache = torch.randint(-2, 3, (pages, page_size, 128), device="cuda").to(
         torch.float8_e4m3fn
     )
-    plan = fmha_index_score_sharded_plan(
+    plan = cp_kernels.prefill_plan(
         torch.tensor(query_lens, dtype=torch.int32),
         torch.tensor(lengths, dtype=torch.int32),
         heads,
@@ -76,7 +79,7 @@ def test_fmha_prefill_shard_scores(
         seq_lens = torch.tensor(lengths, device="cuda", dtype=torch.int32)
         metadata = torch.empty((5, len(lengths) + 1), device="cuda", dtype=torch.int32)
         prepare_prefill_window(cu_q, seq_lens, 0, total_q, metadata)
-        plan = fmha_index_score_sharded_plan_device(
+        plan = cp_kernels.prefill_plan_device(
             metadata[1, :-1],
             metadata[2, :-1],
             metadata[0],
@@ -119,7 +122,7 @@ def test_fmha_prefill_shard_scores(
                 )
             )
             storage.fill_(float("nan"))
-            fmha_index_score_sharded(
+            cp_kernels.prefill_score(
                 query,
                 cache[:, rows].contiguous(),
                 table,
@@ -151,7 +154,11 @@ def test_fmha_prefill_shard_scores(
                     column = block // 2 if page_size == 256 else block
                     reference[start : start + qlen, :, column] = dots.amax(-1)
                 start += qlen
-            if initialize or (page_size == 256 and tp == 4):
+            # Without initialize the contract leaves columns past each token's
+            # causal prefix unwritten; fmha_sm100 writes them anyway at P256 TP4.
+            if initialize or (
+                cp_kernels.name == "msa" and page_size == 256 and tp == 4
+            ):
                 torch.testing.assert_close(scores, reference, rtol=0, atol=0)
             else:
                 positions = torch.cat(
@@ -187,7 +194,7 @@ def test_fmha_prefill_shard_scores(
                 )
                 expected = torch.empty_like(actual)
                 for values, carrier in ((scores, actual), (reference, expected)):
-                    sparse_topk_select_prefill(
+                    cp_kernels.prefill_select(
                         values.contiguous(),
                         valid,
                         carrier,

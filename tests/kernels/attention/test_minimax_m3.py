@@ -2160,6 +2160,24 @@ def test_decode_index_score_cutedsl_correctness(
             side.synchronize()
 
 
+# The unified score buffer's tile dim (index_decode_score_sharded.MAX_K_TILES).
+MAX_K_TILES = 8192
+
+
+@pytest.fixture(params=["msa", "cake"])
+def cp_kernels(request):
+    """Both providers of the sharded indexer kernels (one contract)."""
+    from vllm.models.minimax_m3.nvidia.ops.index_cp_kernels import (
+        get_sharded_indexer_kernels,
+    )
+
+    if request.param == "msa":
+        pytest.importorskip("cutlass")
+    elif not current_platform.is_device_capability_family(100):
+        pytest.skip("The Cake ICP indexer kernels require SM100, SM103 or SM107.")
+    return get_sharded_indexer_kernels(request.param)
+
+
 @pytest.mark.skipif(
     not current_platform.is_device_capability_family(100),
     reason="Sharded index decode score requires Blackwell.",
@@ -2186,18 +2204,10 @@ def test_sharded_decode_index_score_matches_reference(
     score_columns,
     candidate_source,
     pdl_mode,
+    cp_kernels,
 ):
     pytest.importorskip("cutlass")
-    from vllm.third_party.fmha_sm100.api import (
-        sparse_topk_select,
-        sparse_topk_select_prefill,
-    )
-
-    from vllm.models.minimax_m3.nvidia.ops.index_decode_score_sharded import (
-        minimax_m3_index_decode_score_sharded_cutedsl,
-        minimax_m3_index_merge_candidates,
-        minimax_m3_index_select_publish_candidates,
-    )
+    from vllm.third_party.fmha_sm100.api import sparse_topk_select
 
     global_score_columns = (
         (score_columns + page_size // 32 - 1) // (page_size // 32) * (page_size // 32)
@@ -2263,7 +2273,7 @@ def test_sharded_decode_index_score_matches_reference(
         all_scores.fill_(-float("inf"))
         for rank in range(world):
             scores.fill_(1.0e9 + reuse)
-            minimax_m3_index_decode_score_sharded_cutedsl(
+            cp_kernels.decode_score(
                 q,
                 (
                     kv[
@@ -2304,7 +2314,7 @@ def test_sharded_decode_index_score_matches_reference(
             else:
                 torch.maximum(all_scores, masked_scores, out=all_scores)
             if candidate_source == "native_publish":
-                minimax_m3_index_select_publish_candidates(
+                cp_kernels.select_publish(
                     scores,
                     valid,
                     bases,
@@ -2325,7 +2335,7 @@ def test_sharded_decode_index_score_matches_reference(
                 carrier = torch.empty(
                     (heads, total_q, 33), device="cuda", dtype=torch.int32
                 )
-                sparse_topk_select_prefill(
+                cp_kernels.prefill_select(
                     scores,
                     valid,
                     carrier,
@@ -2365,7 +2375,7 @@ def test_sharded_decode_index_score_matches_reference(
                     row[..., 32].fill_(1)
         for owner, r in enumerate(recv):
             head = owner * heads_per_rank
-            minimax_m3_index_merge_candidates(
+            cp_kernels.merge(
                 r[1],
                 valid,
                 actual[:, head : head + heads_per_rank],
@@ -2389,12 +2399,8 @@ def test_sharded_decode_index_score_matches_reference(
 )
 @pytest.mark.parametrize("world", [2, 4])
 @pytest.mark.parametrize("page_size", [128, 256])
-def test_sharded_decode_prefetch_waits_for_current_qk(world, page_size):
+def test_sharded_decode_prefetch_waits_for_current_qk(world, page_size, cp_kernels):
     """An early-triggered producer may still be writing Q and the tail K page."""
-    from vllm.models.minimax_m3.nvidia.ops.index_decode_score_sharded import (
-        MAX_K_TILES,
-        IndexDecodeScoreShardedKernel,
-    )
     from vllm.triton_utils import tl, triton
 
     @triton.jit
@@ -2444,15 +2450,37 @@ def test_sharded_decode_prefetch_waits_for_current_qk(world, page_size):
     if page_size == 256:
         index_offset = rank * 2 // world
         expected = expected[..., index_offset::2]
-    kernel = IndexDecodeScoreShardedKernel.compile(
-        heads,
-        8,
-        1,
-        world_size=world,
-        page_size=page_size,
-        use_pdl=True,
-        prefetch_history=True,
-    )
+    if cp_kernels.name == "msa":
+        from vllm.models.minimax_m3.nvidia.ops.index_decode_score_sharded import (
+            IndexDecodeScoreShardedKernel,
+        )
+
+        kernel = IndexDecodeScoreShardedKernel.compile(
+            heads,
+            8,
+            1,
+            world_size=world,
+            page_size=page_size,
+            use_pdl=True,
+            prefetch_history=True,
+        )
+    else:
+
+        def kernel(q, shard, table, scores, lengths, rank):
+            cp_kernels.decode_score(
+                q,
+                shard,
+                table,
+                lengths,
+                rank,
+                qlen,
+                8,
+                scores,
+                page_size=page_size,
+                world_size=world,
+                use_pdl=True,
+                prefetch_history=True,
+            )
 
     def launch():
         # Clear scratch before the producer so it cannot hide an unsafe prefetch.
@@ -2485,15 +2513,9 @@ def test_sharded_decode_prefetch_waits_for_current_qk(world, page_size):
 @pytest.mark.parametrize("init_blocks,local_blocks", [(0, 0), (1, 1), (3, 4)])
 @pytest.mark.parametrize("tagged", [False, True])
 def test_sharded_select_publish_reuses_slots_with_ties(
-    world, init_blocks, local_blocks, tagged, monkeypatch
+    world, init_blocks, local_blocks, tagged, monkeypatch, cp_kernels
 ):
-    from vllm.models.minimax_m3.nvidia.ops.index_decode_score_sharded import (
-        MAX_K_TILES,
-        minimax_m3_index_merge_candidates,
-        minimax_m3_index_select_publish_candidates,
-    )
-
-    if tagged and world == 2:
+    if tagged and world == 2 and cp_kernels.name == "msa":
         # Force persistent tile reuse and a masked final tile on every GPU.
         monkeypatch.setattr(
             "vllm.models.minimax_m3.nvidia.ops.index_decode_score_sharded.num_compute_units",
@@ -2534,7 +2556,7 @@ def test_sharded_select_publish_reuses_slots_with_ties(
     def launch():
         for slot in range(3):
             for rank in range(world):
-                minimax_m3_index_select_publish_candidates(
+                cp_kernels.select_publish(
                     scores[rank],
                     valid,
                     bases,
@@ -2551,7 +2573,7 @@ def test_sharded_select_publish_reuses_slots_with_ties(
                     generations=publish_generations[rank] if tagged else None,
                 )
             for owner, r in enumerate(recv):
-                minimax_m3_index_merge_candidates(
+                cp_kernels.merge(
                     r[slot],
                     valid,
                     output[:, owner * hpr : (owner + 1) * hpr],
@@ -2641,13 +2663,8 @@ def _assert_sharded_topk(actual, scores, num_valid, init_blocks, local_blocks):
 @pytest.mark.parametrize("world", [2, 4])
 @pytest.mark.parametrize("prefill", [False, True])
 def test_sharded_candidate_merge_deduplicates_and_forces(
-    init_blocks, local_blocks, world, prefill
+    init_blocks, local_blocks, world, prefill, cp_kernels
 ):
-    pytest.importorskip("cutlass")
-    from vllm.models.minimax_m3.nvidia.ops.index_decode_score_sharded import (
-        minimax_m3_index_merge_candidates,
-    )
-
     valid = [48, 48, 48, 3, 0, 1, 15, 16, 17]
     scores = torch.full((world, len(valid), 48), -1000.0)
     blocks = torch.arange(48)
@@ -2694,7 +2711,7 @@ def test_sharded_candidate_merge_deduplicates_and_forces(
     actual = output_storage[1:-1]
     errors = torch.zeros(1, dtype=torch.int32, device="cuda")
     counts = torch.tensor(valid, dtype=torch.int32, device="cuda")
-    minimax_m3_index_merge_candidates(
+    cp_kernels.merge(
         recv[1],
         counts,
         actual,
@@ -2725,14 +2742,165 @@ def test_sharded_candidate_merge_deduplicates_and_forces(
         torch.testing.assert_close(recv[..., :32], before[..., :32], rtol=0, atol=0)
 
 
+def _sharded_chain(
+    kernels,
+    q,
+    kv,
+    block_table,
+    seq_lens,
+    valid,
+    world,
+    page_size,
+    decode_query_len,
+    init_blocks,
+    local_blocks,
+):
+    """One provider's decode chain over every rank of a ``world``-way shard on
+    one GPU: per-rank scores, every owner's published rows, merged output."""
+    total_q, heads, _ = q.shape
+    hpr = heads // world
+    index_scale = 2 if page_size == 256 else 1
+    pages = (int(seq_lens.max()) + page_size - 1) // page_size
+    columns = (pages + 3) // 4 * 4
+    recv = [
+        torch.zeros((3, world, hpr, total_q, 33), device="cuda", dtype=torch.int32)
+        for _ in range(world)
+    ]
+    bases = torch.tensor([r.data_ptr() for r in recv], device="cuda", dtype=torch.int64)
+    errors = torch.zeros(1, device="cuda", dtype=torch.int32)
+    scores = []
+    for rank in range(world):
+        rows = page_size // world
+        shard = (
+            kv[:, rank * rows : (rank + 1) * rows]
+            if page_size == 256
+            else kv[:, rank::world]
+        ).contiguous()
+        out = torch.full((total_q, heads, columns), -float("inf"), device="cuda")
+        kernels.decode_score(
+            q, shard, block_table, seq_lens, rank, decode_query_len, 8, out,
+            page_size=page_size, world_size=world, use_pdl=True,
+            prefetch_history=True,
+        )  # fmt: skip
+        offset = rank * index_scale // world
+        local_valid = torch.where(
+            valid <= offset, 0, (valid - 1 - offset) // index_scale + 1
+        )
+        written = torch.arange(columns, device="cuda") < local_valid[:, None, None]
+        scores.append(out.masked_fill(~written, -float("inf")))
+        kernels.select_publish(
+            out, valid, bases, 0, rank, total_q, errors,
+            world_size=world, heads_per_rank=hpr, init_blocks=init_blocks,
+            local_blocks=local_blocks, spin_limit=1 << 20, use_pdl=True,
+            index_scale=index_scale, index_offset=offset,
+        )  # fmt: skip
+    # Snapshot the rows before the merge consumes their ready words.
+    torch.accelerator.synchronize()
+    rows = [r[0, ..., :32].clone() for r in recv]
+    merged = torch.full((total_q, heads, 16), -9, device="cuda", dtype=torch.int32)
+    for owner, r in enumerate(recv):
+        kernels.merge(
+            r[0], valid, merged[:, owner * hpr : (owner + 1) * hpr], errors,
+            init_blocks=init_blocks, local_blocks=local_blocks, spin_limit=1 << 20,
+            use_pdl=True,
+        )  # fmt: skip
+    torch.accelerator.synchronize()
+    assert errors.item() == 0
+    return scores, rows, merged
+
+
+@pytest.mark.skipif(
+    not current_platform.is_device_capability_family(100),
+    reason="The sharded indexer kernels require SM100, SM103 or SM107.",
+)
+@pytest.mark.parametrize("world", [2, 4])
+@pytest.mark.parametrize("page_size", [128, 256])
+@pytest.mark.parametrize("decode_query_len", [1, 4, 8])
+@pytest.mark.parametrize("init_blocks,local_blocks", [(0, 1), (1, 1), (3, 4)])
+def test_sharded_kernels_cake_matches_msa(
+    world, page_size, decode_query_len, init_blocks, local_blocks
+):
+    """The two providers of one contract give the same bits: per-rank decode
+    scores, every published row (score bits, ids, order, padding), the merged
+    selection, and the prefill carrier rows. Integer-valued inputs keep every
+    fp32 summation order exact, so ties are real and must break the same way."""
+    pytest.importorskip("cutlass")
+    from vllm.models.minimax_m3.nvidia.ops.index_cp_kernels import (
+        get_sharded_indexer_kernels,
+    )
+
+    msa = get_sharded_indexer_kernels("msa")
+    cake = get_sharded_indexer_kernels("cake")
+    torch.manual_seed(5)
+    heads = 4
+    seq_lens = torch.tensor(
+        [97, 129, 2048 + decode_query_len, 4097, 0, 6001],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    pages = -(-int(seq_lens.max()) // page_size)
+    block_table = torch.randperm(
+        len(seq_lens) * pages, device="cuda", dtype=torch.int32
+    ).view(len(seq_lens), pages)
+    total_q = len(seq_lens) * decode_query_len
+    # Small integers: exact dot products and many tied block maxima.
+    q = torch.randint(-2, 3, (total_q, heads, HEAD_DIM), device="cuda").to(
+        torch.float8_e4m3fn
+    )
+    kv = torch.randint(-2, 3, (len(seq_lens) * pages, page_size, HEAD_DIM)).to(
+        device="cuda", dtype=torch.float8_e4m3fn
+    )
+    positions = (
+        seq_lens.repeat_interleave(decode_query_len)
+        - decode_query_len
+        + torch.arange(total_q, device="cuda") % decode_query_len
+    )
+    valid = (positions // BLOCK_SIZE + 1).clamp_min(0).int()
+
+    args = (q, kv, block_table, seq_lens, valid, world, page_size, decode_query_len,
+            init_blocks, local_blocks)  # fmt: skip
+    want_scores, want_rows, want_merged = _sharded_chain(msa, *args)
+    got_scores, got_rows, got_merged = _sharded_chain(cake, *args)
+    for rank in range(world):
+        assert torch.equal(
+            got_scores[rank].view(torch.int32), want_scores[rank].view(torch.int32)
+        ), f"rank {rank}: decode scores differ"
+    for owner in range(world):
+        assert torch.equal(got_rows[owner], want_rows[owner]), (
+            f"owner {owner}: published rows differ"
+        )
+    assert torch.equal(got_merged, want_merged), "merged selection differs"
+
+    # Prefill: the select's carrier rows from one score plane (a decode rank's).
+    index_scale = 2 if page_size == 256 else 1
+    for rank in range(world):
+        offset = rank * index_scale // world
+        carriers = []
+        for kernels in (msa, cake):
+            carrier = torch.full(
+                (heads, total_q, 33), -7, device="cuda", dtype=torch.int32
+            )
+            kernels.prefill_select(
+                want_scores[rank].contiguous(),
+                valid,
+                carrier,
+                force_begin_blocks=init_blocks,
+                force_end_blocks=local_blocks,
+                index_scale=index_scale,
+                index_offset=offset,
+            )
+            carriers.append(carrier)
+        assert torch.equal(carriers[1], carriers[0]), (
+            f"rank {rank}: prefill carrier rows differ"
+        )
+
+
 @pytest.mark.skipif(
     not current_platform.is_device_capability_family(100),
     reason="Native prefill TopK requires SM100 family.",
 )
 @pytest.mark.parametrize("init_blocks,local_blocks", [(0, 0), (1, 1), (3, 4)])
-def test_prefill_topk_emits_original_score_bits(init_blocks, local_blocks):
-    from vllm.third_party.fmha_sm100.api import sparse_topk_select_prefill
-
+def test_prefill_topk_emits_original_score_bits(init_blocks, local_blocks, cp_kernels):
     valid = torch.tensor(
         [0, 1, 15, 16, 17, 33, 48, 3, 16], device="cuda", dtype=torch.int32
     )
@@ -2755,7 +2923,7 @@ def test_prefill_topk_emits_original_score_bits(init_blocks, local_blocks):
     written[1 : 2 * tokens + 1 : 2] = True
 
     def launch():
-        sparse_topk_select_prefill(
+        cp_kernels.prefill_select(
             scores,
             valid,
             carrier,

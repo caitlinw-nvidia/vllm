@@ -32,8 +32,21 @@ PREFILL_CHUNK_SIZE = 1024
 PREFILL_SCORE_BYTES = 32 << 20
 
 
-@ray.remote(num_gpus=1, max_calls=1)
-def _indexer_sharding(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+def _indexer_sharding(cp_kernels):
+    """The worker for one provider of the sharded indexer kernels."""
+
+    @ray.remote(num_gpus=1, max_calls=1)
+    def target(monkeypatch, tp_size, pp_size, rank, distributed_init_port):
+        _check_indexer_sharding(
+            monkeypatch, tp_size, pp_size, rank, distributed_init_port, cp_kernels
+        )
+
+    return target
+
+
+def _check_indexer_sharding(
+    monkeypatch, tp_size, pp_size, rank, distributed_init_port, cp_kernels
+):
     from vllm.distributed.parallel_state import get_tp_group
     from vllm.models.minimax_m3.nvidia import indexer_msa as msa
 
@@ -60,6 +73,7 @@ def _indexer_sharding(monkeypatch, tp_size, pp_size, rank, distributed_init_port
             method="ngram", num_speculative_tokens=7
         )
         config.attention_config.indexer_cache_sharding = "on"
+        config.attention_config.indexer_cp_kernels = cp_kernels
         config.kv_transfer_config = KVTransferConfig(
             kv_connector="SimpleCPUOffloadConnector", kv_role="kv_both"
         )
@@ -67,7 +81,9 @@ def _indexer_sharding(monkeypatch, tp_size, pp_size, rank, distributed_init_port
             init_test_distributed_environment(
                 tp_size, pp_size, rank, distributed_init_port
             )
-            _check_initialization_fallback(config, device, rank)
+            if cp_kernels == "msa":
+                # Kernel-independent; checked once.
+                _check_initialization_fallback(config, device, rank)
             assert msa.resolve_index_k_shard(config, 4, "fp8", 16) == tp_size
             comm = msa.get_comm()
             assert comm is not None
@@ -78,7 +94,8 @@ def _indexer_sharding(monkeypatch, tp_size, pp_size, rank, distributed_init_port
                 assert comm is not None
                 _check_indexer_forwards(config, device, rank, comm)
             config.cache_config.block_size = 128
-            _check_sharding_policy(config, comm)
+            if cp_kernels == "msa":
+                _check_sharding_policy(config, comm)
         get_tp_group().barrier()
 
 
@@ -493,7 +510,8 @@ def _check_indexer_forwards(config, device, rank, comm):
     reason="MiniMax M3 sharded MSA indexer requires SM100",
 )
 @pytest.mark.parametrize("tp_size", [2, 4])
-def test_msa_indexer_tp_matches_replicated(monkeypatch, tp_size):
+@pytest.mark.parametrize("cp_kernels", ["msa", "cake"])
+def test_msa_indexer_tp_matches_replicated(monkeypatch, tp_size, cp_kernels):
     """Real TP score/TopK, both prefill paths, and decode graph replay."""
     if torch.accelerator.device_count() < tp_size:
         pytest.skip(f"Requires {tp_size} GPUs")
@@ -504,7 +522,7 @@ def test_msa_indexer_tp_matches_replicated(monkeypatch, tp_size):
         if src != dst
     ):
         pytest.skip("Requires peer access between all TP GPUs")
-    multi_process_parallel(monkeypatch, tp_size, 1, _indexer_sharding)
+    multi_process_parallel(monkeypatch, tp_size, 1, _indexer_sharding(cp_kernels))
 
 
 def _check_sharding_policy(config, original_comm):

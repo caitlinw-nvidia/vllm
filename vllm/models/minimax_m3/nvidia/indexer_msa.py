@@ -48,6 +48,10 @@ from vllm.models.minimax_m3.common.indexer import (
 from vllm.models.minimax_m3.common.ops.index_topk import (
     minimax_m3_index_decode_score,
 )
+from vllm.models.minimax_m3.nvidia.ops.index_cp_kernels import (
+    ShardedIndexerKernels,
+    get_sharded_indexer_kernels,
+)
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
@@ -188,6 +192,9 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
         self.prefill_unified = (
             self.prefill_local_score
             and vllm_config.attention_config.indexer_prefill_cp == "local_score_unified"
+        )
+        self.cp_kernels = get_sharded_indexer_kernels(
+            vllm_config.attention_config.indexer_cp_kernels
         )
         self.index_k_rank = 0
         self.index_k_slots: torch.Tensor | None = None
@@ -434,10 +441,6 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
                 if self.page_size == 256:
                     blocks = (blocks + 1) // 2
                 score_cols = (blocks + 15) // 16 * 16
-                from vllm.third_party.fmha_sm100.api import (
-                    fmha_index_score_sharded_plan_device,
-                )
-
                 chunk_size = min(
                     PREFILL_FMHA_CHUNK_SIZE,
                     max(
@@ -466,7 +469,7 @@ class MiniMaxM3IndexerMSAMetadataBuilder(MiniMaxM3IndexerMetadataBuilder):
                     assert self.prefill_work_ranges is not None
                     assert self.prefill_work_info is not None
                     assert self.prefill_workspace is not None
-                    chunk_plan = fmha_index_score_sharded_plan_device(
+                    chunk_plan = self.cp_kernels.prefill_plan_device(
                         q_lens,
                         k_lens,
                         cu_q,
@@ -546,9 +549,15 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
         self.index_k_comm: IndexKShardComm | None = None
         self.index_k_ordinal = -1
         self.index_k_rank = 0
+        vllm_config = get_current_vllm_config()
+        self.cp_kernels = get_sharded_indexer_kernels(
+            vllm_config.attention_config.indexer_cp_kernels
+        )
         if self.index_cache.tp_shard > 1:
+            # Every kernel resident before the first exchange or graph capture.
+            self.cp_kernels.warmup(torch.device("cuda", torch.cuda.current_device()))
             comm = get_comm(
-                get_current_vllm_config(),
+                vllm_config,
                 self.num_index_heads * self.index_cache.tp_shard,
             )
             assert comm is not None
@@ -599,10 +608,6 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
             # max_decode_query_len avoids recompiles across runtime decode sizes.
             # Fall back when the flattened Q tile gets too wide for this kernel.
             if sharded:
-                from vllm.models.minimax_m3.nvidia.ops import (
-                    index_decode_score_sharded as sharded_score,
-                )
-
                 comm = self.index_k_comm
                 assert comm is not None
                 assert nd <= comm.max_decode_tokens
@@ -615,7 +620,7 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
                 scores = comm.scores[:nd]
                 index_scale = 2 if page_size == 256 else 1
                 index_offset = comm.rank * index_scale // comm.world
-                sharded_score.minimax_m3_index_decode_score_sharded_cutedsl(
+                self.cp_kernels.decode_score(
                     index_q[:nd],
                     kv,
                     d.block_table,
@@ -629,7 +634,7 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
                     use_pdl=True,
                     prefetch_history=True,
                 )
-                sharded_score.minimax_m3_index_select_publish_candidates(
+                self.cp_kernels.select_publish(
                     scores,
                     num_valid_pages[:nd],
                     comm.tagged_recv_bases if tagged else comm.recv_bases,
@@ -647,7 +652,7 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
                     index_scale=index_scale,
                     index_offset=index_offset,
                 )
-                sharded_score.minimax_m3_index_merge_candidates(
+                self.cp_kernels.merge(
                     (comm.tagged_recv if tagged else comm.recv)[slot_set],
                     num_valid_pages[:nd],
                     buf[:nd],
@@ -700,6 +705,7 @@ class MiniMaxM3IndexerMSAImpl(MiniMaxM3IndexerImpl):
                 buf[start:num_tokens],
                 self.init_blocks,
                 self.local_blocks,
+                self.cp_kernels,
             )
         elif md.prefill_msa is not None:
             from vllm.third_party.fmha_sm100.api import _fmha_sm100
@@ -760,12 +766,11 @@ def prefill_local_score(
     output: torch.Tensor,
     init_blocks: int,
     local_blocks: int,
+    kernels: ShardedIndexerKernels | None = None,
 ) -> None:
     """Score bounded query chunks, then exchange their candidates once per layer."""
-    from vllm.models.minimax_m3.nvidia.ops.index_decode_score_sharded import (
-        minimax_m3_index_merge_candidates,
-    )
-    from vllm.third_party.fmha_sm100.api import sparse_topk_select_prefill
+    if kernels is None:
+        kernels = get_sharded_indexer_kernels("msa")
 
     assert metadata.local_chunks is not None and metadata.local_scores is not None
     assert metadata.candidate_buffers is not None
@@ -779,9 +784,7 @@ def prefill_local_score(
         tokens = query.shape[0]
         scores = metadata.local_scores[:tokens]
         assert chunk.plan is not None
-        from vllm.third_party.fmha_sm100.api import fmha_index_score_sharded
-
-        fmha_index_score_sharded(
+        kernels.prefill_score(
             query,
             kv,
             chunk.block_table,
@@ -795,7 +798,7 @@ def prefill_local_score(
         )
         chunk_send = send[:, chunk.start : chunk.end]
         valid_pages = num_valid_pages[chunk.start : chunk.end]
-        sparse_topk_select_prefill(
+        kernels.prefill_select(
             scores,
             valid_pages,
             chunk_send,
@@ -807,7 +810,7 @@ def prefill_local_score(
     send = send.view(comm.world, comm.hpr, total_tokens, 2 * TOPK + 1)
     received = received.view_as(send)
     torch.distributed.all_to_all_single(received, send, group=comm.group.device_group)
-    minimax_m3_index_merge_candidates(
+    kernels.merge(
         received,
         num_valid_pages,
         output,

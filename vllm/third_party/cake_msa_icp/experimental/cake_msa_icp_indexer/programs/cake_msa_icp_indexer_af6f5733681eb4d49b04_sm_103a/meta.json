@@ -1,0 +1,40 @@
+{
+ "record": "decode_topk16_r128",
+ "library": "cake_msa_icp_indexer_af6f5733681eb4d49b04",
+ "arch": "sm_103a",
+ "kernel_name": "kernel_cake_msa_icp_indexer_af6f5733681eb4d49b04",
+ "cubin_name": "kernel_cake_msa_icp_indexer_af6f5733681eb4d49b04",
+ "nvrtc_options": [
+  "-std=c++17",
+  "-default-device",
+  "-lineinfo",
+  "--device-int128",
+  "--fmad=true",
+  "--no-cache",
+  "--fmad=true"
+ ],
+ "use_pdl": "runtime",
+ "smem_bytes": 117760,
+ "params": [
+  "q",
+  "k",
+  "block_table",
+  "seq_lens",
+  "num_valid_pages",
+  "pool",
+  "bt_stride",
+  "pool_row_stride",
+  "num_heads",
+  "query_len",
+  "columns",
+  "splits",
+  "rank",
+  "world",
+  "page_size",
+  "init_blocks",
+  "local_blocks"
+ ],
+ "kitchen": "launcher: kitchen c83eebc (2026-11-10), export/flour pins of that commit",
+ "kernel_equals_flashinfer": false,
+ "kernel_source": "FlashInfer 100465c csrc (bytes as shipped, license header dropped)"
+}

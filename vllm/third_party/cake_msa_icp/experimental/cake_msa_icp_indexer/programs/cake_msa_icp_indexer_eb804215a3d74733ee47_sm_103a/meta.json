@@ -1,0 +1,29 @@
+{
+ "record": "plan",
+ "library": "cake_msa_icp_indexer_eb804215a3d74733ee47",
+ "arch": "sm_103a",
+ "kernel_name": "kernel_cake_msa_icp_indexer_eb804215a3d74733ee47",
+ "cubin_name": "kernel_cake_msa_icp_indexer_eb804215a3d74733ee47",
+ "nvrtc_options": [
+  "-std=c++17",
+  "-default-device",
+  "-lineinfo",
+  "--device-int128",
+  "--fmad=true",
+  "--no-cache"
+ ],
+ "use_pdl": false,
+ "smem_bytes": 256,
+ "params": [
+  "qo_lens",
+  "kv_lens",
+  "qo_offset",
+  "work_range",
+  "work_info",
+  "batch",
+  "num_ctas"
+ ],
+ "kitchen": "launcher: kitchen c83eebc (2026-11-10), export/flour pins of that commit",
+ "kernel_equals_flashinfer": false,
+ "kernel_source": "FlashInfer 100465c csrc (bytes as shipped, license header dropped)"
+}
