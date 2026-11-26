@@ -2665,6 +2665,9 @@ def _assert_sharded_topk(actual, scores, num_valid, init_blocks, local_blocks):
 def test_sharded_candidate_merge_deduplicates_and_forces(
     init_blocks, local_blocks, world, prefill, cp_kernels
 ):
+    if cp_kernels.name == "cake" and world != 4:
+        # One head per rank here; the Cake kernels take MiniMax-M3's 4 heads.
+        pytest.skip("The Cake ICP indexer kernels require 4 index heads.")
     valid = [48, 48, 48, 3, 0, 1, 15, 16, 17]
     scores = torch.full((world, len(valid), 48), -1000.0)
     blocks = torch.arange(48)
@@ -2809,6 +2812,44 @@ def _sharded_chain(
     return scores, rows, merged
 
 
+_NEG_INF_BITS = -8388608  # 0xFF800000, the padding score word of a row
+
+
+def _canonical_rows(
+    scores, valid, init_blocks, local_blocks, index_scale, index_offset
+):
+    """The contract's Top16 rows ``[T, H, 32]`` of local score columns: the
+    first 16 candidates by (score descending, forced = +inf, NaN = -inf; then
+    global id ascending), emitted ascending by global id as raw score bits then
+    ids, padded with (-inf, -1). Global id of column ``c``: ``c * s + o``."""
+    tokens, heads, columns = scores.shape
+    scores = scores.cpu()
+    out = torch.empty((tokens, heads, 32), dtype=torch.int32)
+    out[..., :16] = _NEG_INF_BITS
+    out[..., 16:] = -1
+    for t, count in enumerate(valid.tolist()):
+        count = min(max(count, 0), 8192, columns * index_scale)
+        local = (
+            0
+            if count <= index_offset
+            else (count - 1 - index_offset) // index_scale + 1
+        )
+        if local == 0:
+            continue
+        ids = [c * index_scale + index_offset for c in range(local)]
+        forced = [i < init_blocks or i >= max(count - local_blocks, 0) for i in ids]
+        for h in range(heads):
+            row = scores[t, h, :local]
+            key = [
+                float("inf") if f else (float("-inf") if v != v else v)
+                for f, v in zip(forced, row.tolist())
+            ]
+            pick = sorted(sorted(range(local), key=lambda c: (-key[c], c))[:16])
+            out[t, h, : len(pick)] = row[pick].view(torch.int32)
+            out[t, h, 16 : 16 + len(pick)] = torch.tensor([ids[c] for c in pick])
+    return out
+
+
 @pytest.mark.skipif(
     not current_platform.is_device_capability_family(100),
     reason="The sharded indexer kernels require SM100, SM103 or SM107.",
@@ -2820,10 +2861,13 @@ def _sharded_chain(
 def test_sharded_kernels_cake_matches_msa(
     world, page_size, decode_query_len, init_blocks, local_blocks
 ):
-    """The two providers of one contract give the same bits: per-rank decode
-    scores, every published row (score bits, ids, order, padding), the merged
-    selection, and the prefill carrier rows. Integer-valued inputs keep every
-    fp32 summation order exact, so ties are real and must break the same way."""
+    """The two providers of one contract on the same inputs. Decode scores are
+    bit-identical. Selections agree up to cutoff ties: the Cake kernels follow
+    the contract's canonical order (lower global id wins a tie) bit for bit in
+    every published row, merged selection and prefill carrier; the msa kernels
+    leave the tie order open (as `_assert_sharded_topk` does), so their rows
+    must hold the same score multiset and their merge a valid top-k. Small
+    integer inputs keep every fp32 sum exact and make ties common."""
     pytest.importorskip("cutlass")
     from vllm.models.minimax_m3.nvidia.ops.index_cp_kernels import (
         get_sharded_indexer_kernels,
@@ -2833,6 +2877,7 @@ def test_sharded_kernels_cake_matches_msa(
     cake = get_sharded_indexer_kernels("cake")
     torch.manual_seed(5)
     heads = 4
+    hpr = heads // world
     seq_lens = torch.tensor(
         [97, 129, 2048 + decode_query_len, 4097, 0, 6001],
         device="cuda",
@@ -2843,7 +2888,6 @@ def test_sharded_kernels_cake_matches_msa(
         len(seq_lens) * pages, device="cuda", dtype=torch.int32
     ).view(len(seq_lens), pages)
     total_q = len(seq_lens) * decode_query_len
-    # Small integers: exact dot products and many tied block maxima.
     q = torch.randint(-2, 3, (total_q, heads, HEAD_DIM), device="cuda").to(
         torch.float8_e4m3fn
     )
@@ -2856,32 +2900,45 @@ def test_sharded_kernels_cake_matches_msa(
         + torch.arange(total_q, device="cuda") % decode_query_len
     )
     valid = (positions // BLOCK_SIZE + 1).clamp_min(0).int()
+    index_scale = 2 if page_size == 256 else 1
 
     args = (q, kv, block_table, seq_lens, valid, world, page_size, decode_query_len,
             init_blocks, local_blocks)  # fmt: skip
-    want_scores, want_rows, want_merged = _sharded_chain(msa, *args)
-    got_scores, got_rows, got_merged = _sharded_chain(cake, *args)
+    msa_scores, msa_rows, msa_merged = _sharded_chain(msa, *args)
+    cake_scores, cake_rows, cake_merged = _sharded_chain(cake, *args)
+
+    global_scores = torch.full(
+        (total_q, heads, pages * page_size // BLOCK_SIZE), -float("inf")
+    )
     for rank in range(world):
         assert torch.equal(
-            got_scores[rank].view(torch.int32), want_scores[rank].view(torch.int32)
+            cake_scores[rank].view(torch.int32), msa_scores[rank].view(torch.int32)
         ), f"rank {rank}: decode scores differ"
-    for owner in range(world):
-        assert torch.equal(got_rows[owner], want_rows[owner]), (
-            f"owner {owner}: published rows differ"
-        )
-    assert torch.equal(got_merged, want_merged), "merged selection differs"
-
-    # Prefill: the select's carrier rows from one score plane (a decode rank's).
-    index_scale = 2 if page_size == 256 else 1
-    for rank in range(world):
         offset = rank * index_scale // world
-        carriers = []
-        for kernels in (msa, cake):
+        local = cake_scores[rank].cpu()
+        columns = global_scores[..., offset::index_scale]
+        torch.maximum(columns, local[..., : columns.shape[-1]], out=columns)
+        canonical = _canonical_rows(
+            local, valid, init_blocks, local_blocks, index_scale, offset
+        )
+        for owner in range(world):
+            want = canonical[:, owner * hpr : (owner + 1) * hpr].transpose(0, 1)
+            where = f"rank {rank} -> owner {owner}"
+            assert torch.equal(cake_rows[owner][rank].cpu(), want), (
+                f"{where}: Cake rows are not the canonical rows"
+            )
+            assert torch.equal(
+                msa_rows[owner][rank, ..., :16].cpu().sort(-1).values,
+                want[..., :16].sort(-1).values,
+            ), f"{where}: msa rows select other scores (not a tie)"
+
+        # Prefill select on the same plane: same rows plus the ready word.
+        for kernels in (cake, msa):
             carrier = torch.full(
                 (heads, total_q, 33), -7, device="cuda", dtype=torch.int32
             )
             kernels.prefill_select(
-                want_scores[rank].contiguous(),
+                cake_scores[rank].contiguous(),
                 valid,
                 carrier,
                 force_begin_blocks=init_blocks,
@@ -2889,10 +2946,24 @@ def test_sharded_kernels_cake_matches_msa(
                 index_scale=index_scale,
                 index_offset=offset,
             )
-            carriers.append(carrier)
-        assert torch.equal(carriers[1], carriers[0]), (
-            f"rank {rank}: prefill carrier rows differ"
-        )
+            carrier = carrier.cpu().transpose(0, 1)
+            assert torch.all(carrier[..., 32] == 1)
+            if kernels is cake:
+                assert torch.equal(carrier[..., :32], canonical), (
+                    f"rank {rank}: Cake carrier rows are not the canonical rows"
+                )
+            else:
+                assert torch.equal(
+                    carrier[..., :16].sort(-1).values,
+                    canonical[..., :16].sort(-1).values,
+                ), f"rank {rank}: msa carrier rows select other scores"
+
+    # Merged: the canonical global Top16 (containment), -1 tail; msa up to ties.
+    merged = _canonical_rows(global_scores, valid, init_blocks, local_blocks, 1, 0)
+    assert torch.equal(cake_merged.cpu(), merged[..., 16:]), (
+        "Cake merged selection is not the canonical one"
+    )
+    _assert_sharded_topk(msa_merged, global_scores, valid, init_blocks, local_blocks)
 
 
 @pytest.mark.skipif(
