@@ -174,6 +174,17 @@ class NixlBaseConnector(KVConnectorBase_V1, SupportsHMA):
         return False
 
     @classmethod
+    def supports_private_kv_cache_pools(
+        cls, kv_transfer_config: KVTransferConfig
+    ) -> bool:
+        # Pull and push workers share the registration: each region carries
+        # its pool's block count and addresses the pool's own rows
+        # (`NixlBaseConnectorWorker.register_kv_caches`), and both build their
+        # READ or WRITE descriptors from it; a host transfer buffer is refused
+        # there.
+        return True
+
+    @classmethod
     def get_required_kvcache_layout(cls, vllm_config: VllmConfig):
         if vllm_config.model_config is None:
             logger.warning_once(
