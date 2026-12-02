@@ -764,6 +764,574 @@
     "use_pdl": true
    }
   },
+  "attention/back_route_gather_vllm_kv": {
+   "file": "attention/back_route_gather_vllm_kv.cu",
+   "compiler": "cake",
+   "defines": [],
+   "source_sha256": "ba0f5be1c41ba82e555022efa65c746a48640ecb9b091b5096452f5ef1347540",
+   "mullm_source_sha256": "ba0f5be1c41ba82e555022efa65c746a48640ecb9b091b5096452f5ef1347540",
+   "entries": [
+    "mm3c.katt_b_publish_route_gather"
+   ],
+   "kernel_symbols": [
+    "kernel_mm3c_katt_b"
+   ],
+   "verification": "GPU (one GB300): bit-identical to the official E4M3 MSA build on the same inputs under shuffled block tables (\u03bcLLM paged parity tests, evidence E6229: back oci 2468851, front oci 2473193); this file's generated source is the tested build's (same SHA-256 in the test prebuild's Cake worker cache, oci 2468049).",
+   "cpu_rebuild": "NVRTC 13.4 with nvrtc.py's options (CPU) is byte-identical to mullm_build.device_sha256",
+   "mullm_family": "att_back",
+   "nvcc_options": [],
+   "mullm_build": {
+    "commit": "7e621a14933219fafdfb285e8b6277b133a375e9",
+    "module": "kernels/cake/katt_b/authoring/weave.py",
+    "factory": "build_katt_b",
+    "arguments": {
+     "arch": "sm_103a",
+     "heads": 4,
+     "rows": 4,
+     "max_pages": 8224,
+     "evict_first": true,
+     "trace": false,
+     "world": 16,
+     "spread": true,
+     "route": true,
+     "gather": 2,
+     "otag": true,
+     "msa": true,
+     "vllm_kv": true
+    },
+    "device_compiler": "cake=d6054ce9a289aacf054096d8cf0082fcfa3d0086;nvrtc=13.4;python=3.13.7;options=",
+    "device_sha256": "20d4131a1380b54f80abf749dc2b5fc0221f503e45da095d2b5586dea95f8d74"
+   },
+   "launch": {
+    "block": [
+     288,
+     1,
+     1
+    ],
+    "cluster_dimensions": [
+     16,
+     1,
+     1
+    ],
+    "cooperative": false,
+    "function_attributes": [
+     [
+      "non_portable_cluster_size_allowed",
+      1
+     ]
+    ],
+    "kernel_symbol": "kernel_mm3c_katt_b",
+    "parameters": [
+     {
+      "kind": "pointer",
+      "name": "KV",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "KvTable",
+      "type": "int32"
+     },
+     {
+      "kind": "tensor_map",
+      "name": "W",
+      "type": "CUtensorMap"
+     },
+     {
+      "kind": "pointer",
+      "name": "Lists",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Scores",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Q",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "Control",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "S",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "Arrivals",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Sel",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "O",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "O32",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Y",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "Trace",
+      "type": "uint64"
+     },
+     {
+      "kind": "scalar",
+      "name": "pages",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "scale_log2",
+      "type": "float32"
+     },
+     {
+      "kind": "scalar",
+      "name": "rank",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "publish_buffer",
+      "type": "int32"
+     },
+     {
+      "kind": "param_array",
+      "name": "peers",
+      "type": "uint64"
+     },
+     {
+      "kind": "pointer",
+      "name": "Residual",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "RouteFold",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "RouteGate",
+      "type": "float32"
+     },
+     {
+      "kind": "param_array",
+      "name": "route_peers",
+      "type": "uint64"
+     },
+     {
+      "kind": "pointer",
+      "name": "Epoch",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "list_buffer",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "ordinal",
+      "type": "int32"
+     },
+     {
+      "kind": "param_array",
+      "name": "sp4_bases",
+      "type": "uint64"
+     },
+     {
+      "kind": "pointer",
+      "name": "OWords",
+      "type": "uint64"
+     }
+    ],
+    "shared_memory_bytes": 158208,
+    "toolchain": {
+     "cake_revision": "d6054ce9a289aacf054096d8cf0082fcfa3d0086",
+     "compile_options": [],
+     "nvrtc": "13.4",
+     "python": "3.13.7"
+    },
+    "use_pdl": true
+   }
+  },
+  "attention/back_route_vllm_kv": {
+   "file": "attention/back_route_vllm_kv.cu",
+   "compiler": "cake",
+   "defines": [],
+   "source_sha256": "42e8dedb0e2b856b3226d00fa44859501402ee93daf116b337da813bd553822d",
+   "mullm_source_sha256": "42e8dedb0e2b856b3226d00fa44859501402ee93daf116b337da813bd553822d",
+   "entries": [
+    "mm3c.katt_b_publish_route_otag"
+   ],
+   "kernel_symbols": [
+    "kernel_mm3c_katt_b"
+   ],
+   "verification": "GPU (one GB300): bit-identical to the official E4M3 MSA build on the same inputs under shuffled block tables (\u03bcLLM paged parity tests, evidence E6229: back oci 2468851, front oci 2473193); this file's generated source is the tested build's (same SHA-256 in the test prebuild's Cake worker cache, oci 2468049).",
+   "cpu_rebuild": "NVRTC 13.4 with nvrtc.py's options (CPU) is byte-identical to mullm_build.device_sha256",
+   "mullm_family": "att_back",
+   "nvcc_options": [],
+   "mullm_build": {
+    "commit": "7e621a14933219fafdfb285e8b6277b133a375e9",
+    "module": "kernels/cake/katt_b/authoring/weave.py",
+    "factory": "build_katt_b",
+    "arguments": {
+     "arch": "sm_103a",
+     "heads": 4,
+     "rows": 4,
+     "max_pages": 8224,
+     "evict_first": true,
+     "trace": false,
+     "world": 16,
+     "spread": true,
+     "route": true,
+     "otag": true,
+     "msa": true,
+     "vllm_kv": true
+    },
+    "device_compiler": "cake=d6054ce9a289aacf054096d8cf0082fcfa3d0086;nvrtc=13.4;python=3.13.7;options=",
+    "device_sha256": "533044ff92274baa01f9c05d5085ed996fe56aee31d792bfcf737f873d25df0e"
+   },
+   "launch": {
+    "block": [
+     288,
+     1,
+     1
+    ],
+    "cluster_dimensions": [
+     16,
+     1,
+     1
+    ],
+    "cooperative": false,
+    "function_attributes": [
+     [
+      "non_portable_cluster_size_allowed",
+      1
+     ]
+    ],
+    "kernel_symbol": "kernel_mm3c_katt_b",
+    "parameters": [
+     {
+      "kind": "pointer",
+      "name": "KV",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "KvTable",
+      "type": "int32"
+     },
+     {
+      "kind": "tensor_map",
+      "name": "W",
+      "type": "CUtensorMap"
+     },
+     {
+      "kind": "pointer",
+      "name": "Lists",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Scores",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Q",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "Control",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "S",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "Arrivals",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Sel",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "O",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "O32",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Y",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "Trace",
+      "type": "uint64"
+     },
+     {
+      "kind": "scalar",
+      "name": "pages",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "scale_log2",
+      "type": "float32"
+     },
+     {
+      "kind": "scalar",
+      "name": "rank",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "publish_buffer",
+      "type": "int32"
+     },
+     {
+      "kind": "param_array",
+      "name": "peers",
+      "type": "uint64"
+     },
+     {
+      "kind": "pointer",
+      "name": "Residual",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "RouteFold",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "RouteGate",
+      "type": "float32"
+     },
+     {
+      "kind": "param_array",
+      "name": "route_peers",
+      "type": "uint64"
+     },
+     {
+      "kind": "pointer",
+      "name": "Epoch",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "ordinal",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "OWords",
+      "type": "uint64"
+     }
+    ],
+    "shared_memory_bytes": 144896,
+    "toolchain": {
+     "cake_revision": "d6054ce9a289aacf054096d8cf0082fcfa3d0086",
+     "compile_options": [],
+     "nvrtc": "13.4",
+     "python": "3.13.7"
+    },
+    "use_pdl": true
+   }
+  },
+  "attention/back_vllm_kv": {
+   "file": "attention/back_vllm_kv.cu",
+   "compiler": "cake",
+   "defines": [],
+   "source_sha256": "95908fc38b64afaa9494d38c826b185f7553ca4ffd60ab234955760f77318168",
+   "mullm_source_sha256": "95908fc38b64afaa9494d38c826b185f7553ca4ffd60ab234955760f77318168",
+   "entries": [
+    "mm3c.katt_b_publish"
+   ],
+   "kernel_symbols": [
+    "kernel_mm3c_katt_b"
+   ],
+   "verification": "GPU (one GB300): bit-identical to the official E4M3 MSA build on the same inputs under shuffled block tables (\u03bcLLM paged parity tests, evidence E6229: back oci 2468851, front oci 2473193); this file's generated source is the tested build's (same SHA-256 in the test prebuild's Cake worker cache, oci 2468049).",
+   "cpu_rebuild": "NVRTC 13.4 with nvrtc.py's options (CPU) is byte-identical to mullm_build.device_sha256",
+   "mullm_family": "att_back",
+   "nvcc_options": [],
+   "mullm_build": {
+    "commit": "7e621a14933219fafdfb285e8b6277b133a375e9",
+    "module": "kernels/cake/katt_b/authoring/weave.py",
+    "factory": "build_katt_b",
+    "arguments": {
+     "arch": "sm_103a",
+     "heads": 4,
+     "rows": 4,
+     "max_pages": 8224,
+     "evict_first": true,
+     "trace": false,
+     "world": 16,
+     "spread": true,
+     "msa": true,
+     "vllm_kv": true
+    },
+    "device_compiler": "cake=d6054ce9a289aacf054096d8cf0082fcfa3d0086;nvrtc=13.4;python=3.13.7;options=",
+    "device_sha256": "26aef6e62000b9d6f23871ca0d195bdab86dcd8c6a40bb9dde754383c33cb8b0"
+   },
+   "launch": {
+    "block": [
+     288,
+     1,
+     1
+    ],
+    "cluster_dimensions": [
+     16,
+     1,
+     1
+    ],
+    "cooperative": false,
+    "function_attributes": [
+     [
+      "non_portable_cluster_size_allowed",
+      1
+     ]
+    ],
+    "kernel_symbol": "kernel_mm3c_katt_b",
+    "parameters": [
+     {
+      "kind": "pointer",
+      "name": "KV",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "KvTable",
+      "type": "int32"
+     },
+     {
+      "kind": "tensor_map",
+      "name": "W",
+      "type": "CUtensorMap"
+     },
+     {
+      "kind": "pointer",
+      "name": "Lists",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Scores",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Q",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "Control",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "S",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "Arrivals",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Sel",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "O",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "O32",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Y",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "Trace",
+      "type": "uint64"
+     },
+     {
+      "kind": "scalar",
+      "name": "pages",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "scale_log2",
+      "type": "float32"
+     },
+     {
+      "kind": "scalar",
+      "name": "rank",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "publish_buffer",
+      "type": "int32"
+     },
+     {
+      "kind": "param_array",
+      "name": "peers",
+      "type": "uint64"
+     }
+    ],
+    "shared_memory_bytes": 136576,
+    "toolchain": {
+     "cake_revision": "d6054ce9a289aacf054096d8cf0082fcfa3d0086",
+     "compile_options": [],
+     "nvrtc": "13.4",
+     "python": "3.13.7"
+    },
+    "use_pdl": true
+   }
+  },
   "attention/front_msa": {
    "file": "attention/front_msa.cu",
    "compiler": "cake",
@@ -1173,6 +1741,802 @@
       "kind": "param_array",
       "name": "TrayLists",
       "type": "uint64"
+     }
+    ],
+    "shared_memory_bytes": 231168,
+    "toolchain": {
+     "cake_revision": "d6054ce9a289aacf054096d8cf0082fcfa3d0086",
+     "compile_options": [],
+     "nvrtc": "13.4",
+     "python": "3.13.7"
+    },
+    "use_pdl": true
+   }
+  },
+  "attention/front_msa_sp4_vllm_ik": {
+   "file": "attention/front_msa_sp4_vllm_ik.cu",
+   "compiler": "cake",
+   "defines": [],
+   "source_sha256": "5d273a5401e0e038cfe8ab2fe8c0322901a670ebbf9b1e40ab90d916da2c967a",
+   "mullm_source_sha256": "5d273a5401e0e038cfe8ab2fe8c0322901a670ebbf9b1e40ab90d916da2c967a",
+   "entries": [
+    "mm3c.att_front_s3a_sp4_msa_vllm_ik"
+   ],
+   "kernel_symbols": [
+    "kernel_mm3c_att_front"
+   ],
+   "verification": "Not GPU-tested as a build. Its scan code ran on GPU through the lo build at AF-SP4's tray shards (modulus 4; evidence E6229); the tray exchange of its lists over paged index pages awaits the 4-tray long-context agreement gate.",
+   "requires": "NVRTC or NVCC 13.4 or newer: the index-K scan converts NVFP4 with PTX mul.rn.satfinite.e4m3x4.e2m1x4.e4m3x4 (SASS QMUL4), which older toolkits reject; \u03bcLLM compiled this build with NVCC 13.4 (launch.toolchain.nvcc)",
+   "cpu_rebuild": "NVRTC 13.4 with nvrtc.py's options (CPU) has the same SASS as mullm_build's NVCC 13.4 cubin (ELF bytes differ); NVRTC 13.1 rejects it",
+   "mullm_family": "att_front",
+   "nvcc_options": [],
+   "mullm_build": {
+    "commit": "7e621a14933219fafdfb285e8b6277b133a375e9",
+    "module": "kernels/cake/katt_f/authoring/att_front.py",
+    "factory": "build",
+    "arguments": {
+     "arch": "sm_103a",
+     "rows": 4,
+     "max_pages": 8224,
+     "trace": false,
+     "prewait": false,
+     "h_scans": false,
+     "tagged": true,
+     "units": true,
+     "prewait_pages": 9,
+     "sp4": true,
+     "msa": true,
+     "vllm_kv": true,
+     "vllm_ik": true
+    },
+    "device_compiler": "cake=d6054ce9a289aacf054096d8cf0082fcfa3d0086;nvrtc=13.4;python=3.13.7;options=;nvcc=Build cuda_13.4.r13.4/compiler.38855100_0",
+    "device_sha256": "5b49682c1a53ee1c57726dcdb6470e6d210eb44305f52ffd1ac8c2fb8d7aa418"
+   },
+   "launch": {
+    "block": [
+     512,
+     1,
+     1
+    ],
+    "cluster_dimensions": [
+     16,
+     1,
+     1
+    ],
+    "cooperative": false,
+    "function_attributes": [
+     [
+      "non_portable_cluster_size_allowed",
+      1
+     ]
+    ],
+    "kernel_symbol": "kernel_mm3c_att_front",
+    "parameters": [
+     {
+      "kind": "pointer",
+      "name": "IndexK",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "IkTable",
+      "type": "int32"
+     },
+     {
+      "kind": "tensor_map",
+      "name": "W",
+      "type": "CUtensorMap"
+     },
+     {
+      "kind": "tensor_map",
+      "name": "S",
+      "type": "CUtensorMap"
+     },
+     {
+      "kind": "pointer",
+      "name": "Iq",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Qkv",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Normed",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Control",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Rope",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Gamma",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Kv",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "KvTable",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "IndexKW",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "Flags",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Scores",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Lists",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Q",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Trace",
+      "type": "uint64"
+     },
+     {
+      "kind": "scalar",
+      "name": "pages",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "head",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "modulus",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "residue",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "rows",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "limit",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "list_buffer",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "ordinal",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Epoch",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "ScoresTag",
+      "type": "uint64"
+     },
+     {
+      "kind": "param_array",
+      "name": "TrayLists",
+      "type": "uint64"
+     }
+    ],
+    "shared_memory_bytes": 231168,
+    "toolchain": {
+     "cake_revision": "d6054ce9a289aacf054096d8cf0082fcfa3d0086",
+     "compile_options": [],
+     "nvcc": "Build cuda_13.4.r13.4/compiler.38855100_0",
+     "nvrtc": "13.4",
+     "python": "3.13.7"
+    },
+    "use_pdl": true
+   }
+  },
+  "attention/front_msa_sp4_vllm_kv": {
+   "file": "attention/front_msa_sp4_vllm_kv.cu",
+   "compiler": "cake",
+   "defines": [],
+   "source_sha256": "3a3d9f7b9dd11008ffc6e27c80f2616c5e7325284a06130676074f3935184781",
+   "mullm_source_sha256": "3a3d9f7b9dd11008ffc6e27c80f2616c5e7325284a06130676074f3935184781",
+   "entries": [
+    "mm3c.att_front_s3a_sp4_msa_vllm_kv"
+   ],
+   "kernel_symbols": [
+    "kernel_mm3c_att_front"
+   ],
+   "verification": "Not GPU-tested as a build. Its scan code ran on GPU through the lo build at AF-SP4's tray shards (modulus 4; evidence E6229); the tray exchange of its lists over paged index pages awaits the 4-tray long-context agreement gate.",
+   "cpu_rebuild": "NVRTC 13.4 with nvrtc.py's options (CPU) is byte-identical to mullm_build.device_sha256",
+   "mullm_family": "att_front",
+   "nvcc_options": [],
+   "mullm_build": {
+    "commit": "7e621a14933219fafdfb285e8b6277b133a375e9",
+    "module": "kernels/cake/katt_f/authoring/att_front.py",
+    "factory": "build",
+    "arguments": {
+     "arch": "sm_103a",
+     "rows": 4,
+     "max_pages": 8224,
+     "trace": false,
+     "prewait": false,
+     "h_scans": false,
+     "tagged": true,
+     "units": true,
+     "prewait_pages": 9,
+     "sp4": true,
+     "msa": true,
+     "vllm_kv": true
+    },
+    "device_compiler": "cake=d6054ce9a289aacf054096d8cf0082fcfa3d0086;nvrtc=13.4;python=3.13.7;options=",
+    "device_sha256": "0391a5b59b8add1308d65496072ffcf43010fc15734342ef53d0d7473ed12866"
+   },
+   "launch": {
+    "block": [
+     384,
+     1,
+     1
+    ],
+    "cluster_dimensions": [
+     16,
+     1,
+     1
+    ],
+    "cooperative": false,
+    "function_attributes": [
+     [
+      "non_portable_cluster_size_allowed",
+      1
+     ]
+    ],
+    "kernel_symbol": "kernel_mm3c_att_front",
+    "parameters": [
+     {
+      "kind": "tensor_map",
+      "name": "IndexK",
+      "type": "CUtensorMap"
+     },
+     {
+      "kind": "tensor_map",
+      "name": "W",
+      "type": "CUtensorMap"
+     },
+     {
+      "kind": "tensor_map",
+      "name": "S",
+      "type": "CUtensorMap"
+     },
+     {
+      "kind": "pointer",
+      "name": "Iq",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Qkv",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Normed",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Control",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Rope",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Gamma",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Kv",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "KvTable",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "IndexKW",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Flags",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Scores",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Lists",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Q",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Trace",
+      "type": "uint64"
+     },
+     {
+      "kind": "scalar",
+      "name": "pages",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "head",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "modulus",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "residue",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "rows",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "limit",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "list_buffer",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "ordinal",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Epoch",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "ScoresTag",
+      "type": "uint64"
+     },
+     {
+      "kind": "param_array",
+      "name": "TrayLists",
+      "type": "uint64"
+     }
+    ],
+    "shared_memory_bytes": 231168,
+    "toolchain": {
+     "cake_revision": "d6054ce9a289aacf054096d8cf0082fcfa3d0086",
+     "compile_options": [],
+     "nvrtc": "13.4",
+     "python": "3.13.7"
+    },
+    "use_pdl": true
+   }
+  },
+  "attention/front_msa_vllm_ik": {
+   "file": "attention/front_msa_vllm_ik.cu",
+   "compiler": "cake",
+   "defines": [],
+   "source_sha256": "1c81b80b8b0e41ff9abc43a425b4bc90f8225851bdc4ad07a9409f6816efc132",
+   "mullm_source_sha256": "1c81b80b8b0e41ff9abc43a425b4bc90f8225851bdc4ad07a9409f6816efc132",
+   "entries": [
+    "mm3c.att_front_s3a_msa_vllm_ik"
+   ],
+   "kernel_symbols": [
+    "kernel_mm3c_att_front"
+   ],
+   "verification": "GPU (one GB300): bit-identical to the official E4M3 MSA build on the same inputs under shuffled block tables (\u03bcLLM paged parity tests, evidence E6229: back oci 2468851, front oci 2473193); this file's generated source is the tested build's (same SHA-256 in the test prebuild's Cake worker cache, oci 2468049).",
+   "requires": "NVRTC or NVCC 13.4 or newer: the index-K scan converts NVFP4 with PTX mul.rn.satfinite.e4m3x4.e2m1x4.e4m3x4 (SASS QMUL4), which older toolkits reject; \u03bcLLM compiled this build with NVCC 13.4 (launch.toolchain.nvcc)",
+   "cpu_rebuild": "NVRTC 13.4 with nvrtc.py's options (CPU) has the same SASS as mullm_build's NVCC 13.4 cubin (ELF bytes differ); NVRTC 13.1 rejects it",
+   "mullm_family": "att_front",
+   "nvcc_options": [],
+   "mullm_build": {
+    "commit": "7e621a14933219fafdfb285e8b6277b133a375e9",
+    "module": "kernels/cake/katt_f/authoring/att_front.py",
+    "factory": "build",
+    "arguments": {
+     "arch": "sm_103a",
+     "rows": 4,
+     "max_pages": 8224,
+     "trace": false,
+     "prewait": false,
+     "h_scans": false,
+     "tagged": true,
+     "units": true,
+     "prewait_pages": 9,
+     "msa": true,
+     "vllm_kv": true,
+     "vllm_ik": true
+    },
+    "device_compiler": "cake=d6054ce9a289aacf054096d8cf0082fcfa3d0086;nvrtc=13.4;python=3.13.7;options=;nvcc=Build cuda_13.4.r13.4/compiler.38855100_0",
+    "device_sha256": "df9b9e6c32bd7ba330812a2a40f8ab88ab37f4b5fa386c455e9d4a823b153202"
+   },
+   "launch": {
+    "block": [
+     512,
+     1,
+     1
+    ],
+    "cluster_dimensions": [
+     16,
+     1,
+     1
+    ],
+    "cooperative": false,
+    "function_attributes": [
+     [
+      "non_portable_cluster_size_allowed",
+      1
+     ]
+    ],
+    "kernel_symbol": "kernel_mm3c_att_front",
+    "parameters": [
+     {
+      "kind": "pointer",
+      "name": "IndexK",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "IkTable",
+      "type": "int32"
+     },
+     {
+      "kind": "tensor_map",
+      "name": "W",
+      "type": "CUtensorMap"
+     },
+     {
+      "kind": "tensor_map",
+      "name": "S",
+      "type": "CUtensorMap"
+     },
+     {
+      "kind": "pointer",
+      "name": "Iq",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Qkv",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Normed",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Control",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Rope",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Gamma",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Kv",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "KvTable",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "IndexKW",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "Flags",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Scores",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Lists",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Q",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Trace",
+      "type": "uint64"
+     },
+     {
+      "kind": "scalar",
+      "name": "pages",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "head",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "modulus",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "residue",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "rows",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "limit",
+      "type": "int32"
+     }
+    ],
+    "shared_memory_bytes": 231168,
+    "toolchain": {
+     "cake_revision": "d6054ce9a289aacf054096d8cf0082fcfa3d0086",
+     "compile_options": [],
+     "nvcc": "Build cuda_13.4.r13.4/compiler.38855100_0",
+     "nvrtc": "13.4",
+     "python": "3.13.7"
+    },
+    "use_pdl": true
+   }
+  },
+  "attention/front_msa_vllm_kv": {
+   "file": "attention/front_msa_vllm_kv.cu",
+   "compiler": "cake",
+   "defines": [],
+   "source_sha256": "1080b464f9029f248e916d626b973e4a67840fa838f9f431db61924d594d444f",
+   "mullm_source_sha256": "1080b464f9029f248e916d626b973e4a67840fa838f9f431db61924d594d444f",
+   "entries": [
+    "mm3c.att_front_s3a_msa_vllm_kv"
+   ],
+   "kernel_symbols": [
+    "kernel_mm3c_att_front"
+   ],
+   "verification": "GPU (one GB300): bit-identical to the official E4M3 MSA build on the same inputs under shuffled block tables (\u03bcLLM paged parity tests, evidence E6229: back oci 2468851, front oci 2473193); this file's generated source is the tested build's (same SHA-256 in the test prebuild's Cake worker cache, oci 2468049).",
+   "cpu_rebuild": "NVRTC 13.4 with nvrtc.py's options (CPU) is byte-identical to mullm_build.device_sha256",
+   "mullm_family": "att_front",
+   "nvcc_options": [],
+   "mullm_build": {
+    "commit": "7e621a14933219fafdfb285e8b6277b133a375e9",
+    "module": "kernels/cake/katt_f/authoring/att_front.py",
+    "factory": "build",
+    "arguments": {
+     "arch": "sm_103a",
+     "rows": 4,
+     "max_pages": 8224,
+     "trace": false,
+     "prewait": false,
+     "h_scans": false,
+     "tagged": true,
+     "units": true,
+     "prewait_pages": 9,
+     "msa": true,
+     "vllm_kv": true
+    },
+    "device_compiler": "cake=d6054ce9a289aacf054096d8cf0082fcfa3d0086;nvrtc=13.4;python=3.13.7;options=",
+    "device_sha256": "3e9adcedcba3901ec35f725df3d45f664547cffd81acc8e7619f147f19cf0531"
+   },
+   "launch": {
+    "block": [
+     384,
+     1,
+     1
+    ],
+    "cluster_dimensions": [
+     16,
+     1,
+     1
+    ],
+    "cooperative": false,
+    "function_attributes": [
+     [
+      "non_portable_cluster_size_allowed",
+      1
+     ]
+    ],
+    "kernel_symbol": "kernel_mm3c_att_front",
+    "parameters": [
+     {
+      "kind": "tensor_map",
+      "name": "IndexK",
+      "type": "CUtensorMap"
+     },
+     {
+      "kind": "tensor_map",
+      "name": "W",
+      "type": "CUtensorMap"
+     },
+     {
+      "kind": "tensor_map",
+      "name": "S",
+      "type": "CUtensorMap"
+     },
+     {
+      "kind": "pointer",
+      "name": "Iq",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Qkv",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Normed",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Control",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Rope",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Gamma",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Kv",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "KvTable",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "IndexKW",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Flags",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Scores",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Lists",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Q",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Trace",
+      "type": "uint64"
+     },
+     {
+      "kind": "scalar",
+      "name": "pages",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "head",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "modulus",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "residue",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "rows",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "limit",
+      "type": "int32"
      }
     ],
     "shared_memory_bytes": 231168,

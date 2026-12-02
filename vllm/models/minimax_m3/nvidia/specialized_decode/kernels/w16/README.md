@@ -40,7 +40,8 @@ generated source. `kernels.json` keeps μLLM's own family and build id for each 
 against the served cubin, `load_function` loads it through the CUDA driver.
 
 Compile all of them, and check each against the served cubin, with
-`for b in builds(): matches_served(b, compile_build(b))` (CUDA 13.4 NVRTC, `sm_103a`). The three `attention/back*` builds need a newer NVRTC than 13.1 (13.1's ptxas rejects their `cvt` forms); byte equality with the
+`for b in builds(): matches_served(b, compile_build(b))` over the builds that carry a `served_device_sha256` (the 24
+served ones; CUDA 13.4 NVRTC, `sm_103a`). The three `attention/back*` builds need a newer NVRTC than 13.1 (13.1's ptxas rejects their `cvt` forms); byte equality with the
 served cubins needs 13.4, the official's toolkit.
 
 - Cake kernels: `-std=c++17 -default-device --device-int128`, the CUDA include paths, and the kernel's own Cake options
@@ -63,14 +64,75 @@ source. Each NVRTC build is compared with the cubin the official loaded:
 | `hand_sass` | 12 | same SASS as the served nvcc cubin (ELF bytes differ only by nvcc's line tables) |
 | `hand_codegen` | 2 (`dspark/markov`, `control/step_control`) | NVRTC's SASS differs from nvcc's, deterministically (nvcc reproduces the served cubin; the shims and `-default-device` do not cause it). `step_control`: one instruction form; `dspark_markov`: 48 more instructions. Needs a GPU parity check, or nvcc for these two |
 
+## Paged NVFP4 attention builds
+
+`kernels.json` also lists seven attention builds that the official did not launch, from μLLM `7e621a1493` (Cake
+`d6054ce9a289`): the MSA attention with its K/V cache in vLLM's paged NVFP4 plane (`u8 [blocks, 2, 128, 72]`, read
+through the request's int32 block-table row `kv_table`) instead of the contiguous E4M3 cache, and in the two `vllm_ik`
+fronts the index keys too (`u8 [blocks, 128, 72]` through `ik_table`). Each is its served twin plus the paged operands;
+`attention/host.py` launches them.
+
+| Build | μLLM entry | Served twin |
+| --- | --- | --- |
+| `front_msa_vllm_kv`, `front_msa_vllm_ik` | `mm3c.att_front_s3a_msa_vllm_kv` / `_vllm_ik` | `front_msa` |
+| `front_msa_sp4_vllm_kv`, `front_msa_sp4_vllm_ik` | `mm3c.att_front_s3a_sp4_msa_vllm_kv` / `_vllm_ik` | `front_msa_sp4` |
+| `back_vllm_kv` | `mm3c.katt_b_publish` | `back` |
+| `back_route_vllm_kv` | `mm3c.katt_b_publish_route_otag` | `back_route` |
+| `back_route_gather_vllm_kv` | `mm3c.katt_b_publish_route_gather` | `back_route_gather` |
+
+On one GB300, μLLM's paged parity tests (evidence E6229: back oci 2468851, front oci 2473193) found the five lo builds
+(`front_msa_vllm_kv`, `front_msa_vllm_ik` and the three backs) bit-identical to their served twins on the same inputs
+under shuffled block tables; these files' generated sources are the tested builds'. The two sp4 fronts were not tested
+as builds: their sharded index scan ran in the lo builds' modulus-4 cases, and their tray exchange over paged index
+pages awaits a multi-tray test. Each entry's `verification` says which. The `vllm_*` builds' launch code
+(`attention/host.py`) is not yet GPU-tested. Their entries record μLLM's build (`mullm_build`: commit, factory
+arguments, the cubin μLLM built) instead of a served cubin, so the served-cubin check above applies to the 24 served
+builds only. The two `vllm_ik` builds need NVRTC or NVCC 13.4 or newer: their index scan converts NVFP4 with PTX
+`mul.rn.satfinite.e4m3x4.e2m1x4.e4m3x4` (SASS QMUL4), and μLLM compiled them with NVCC 13.4. On CPU, NVRTC 13.4 with
+`nvrtc.py`'s options rebuilds the five others byte for byte and the two `vllm_ik` builds with the same SASS as μLLM's
+cubins (`cpu_rebuild`); NVRTC 13.1 rejects the `vllm_ik` builds.
+
 ## Status in the specialized decode
 
-Sources and loader only: no stage adapter uses them, `SUPPORTED_TP_SIZES` does not include 16, and nothing in the
-executor reaches them. Still to come, in the layout of the TP4 kernels beside this folder (`kernels/moe/`,
-`kernels/o_proj/`): a `host.py` per kernel folder for the per-step arguments (in place of μLLM's host launch preparation, see below), a
-`weights.py`
-for the weight layouts, the KV cache format, peer and Lamport buffers in `KernelContext`, TP16 stage adapters
-registered in `kernels/__init__.py`, and the W16 launch order in the executor's layer loop.
+At TP16 these kernels run through the W16 executor, `runtime/w16_decode.py` (`W16Decode`), which the specialized decode
+selects with `DecodeConfig.w16` (the TP16 requirements are in `unsupported()`, the package's `__init__.py`; see its
+`AGENTS.md`). The executor is being added: inside the FULL CUDA graph of a one-request decode step of 4 rows (DSpark
+K = 3) it launches the 60 layers' kernels in `launch_order.json`'s `decode` order without the control, sampler, DSpark
+and LM-head kernels, on the paged builds `front_msa_vllm_ik`, `back_vllm_kv` and `back_route_vllm_kv` (the lo graph, no
+AF-SP4). vLLM's embedding, LM head, logits gather, rejection sampler and DSpark drafter stay its own. It builds on:
+
+- Launch preparation, ports of μLLM's host code (below): `attention/host.py` (the paged fronts and backs),
+  `comm/host.py` (the receives), `moe/host.py` (the per-row MoE FFN), `gemv/host.py` and `gemv/bf16_host.py` (the
+  MXFP8 and BF16 GEMVs), `mlp/host.py` (SwiGLU-OAI), `allreduce/host.py` (the Lamport all-reduce with Gemma norm) and
+  `lm_head/host.py`, over `_launch.py` (cubin load, `cuLaunchKernelEx` with clusters and PDL, TMA maps) and
+  `_buffers.py` (every peer-memory slice and persistent word, allocated over a `_comm.PeerTransport`).
+- Weight packers from the loaded vLLM layers (vLLM keeps its own copies): `attention/weights.py`, `moe/weights.py`,
+  `gemv/weights.py` and `lm_head/weights.py`.
+- vLLM's own step kernels (`step/`): the step start, which writes `control[0]` and advances the epoch (in μLLM the
+  cycle commit and the token sampler do), and layer 0's input norm (μLLM's prologue without its token gather); and the
+  operands no packer produces (`glue/weights.py`: the norm gains and the RoPE table).
+- The NVRTC selection in `nvrtc.py`: before the build compiles, `select_nvrtc(MIN_NVRTC_VERSION)` chooses the library
+  every compile loads and checks its version (13.4): the one the `W16_NVRTC_LIB` environment variable names (the
+  deployment's knob; `use_nvrtc(path)` from Python), else the one `cuda.bindings` loads or, when that one is older (it
+  takes the NVRTC of PyTorch's CUDA wheels first), the CUDA toolkit's `lib64/libnvrtc.so.13`, the toolkit whose headers
+  the builds include.
+
+GPU-verified, on one GB300:
+
+- Five paged attention builds (`front_msa_vllm_kv`, `front_msa_vllm_ik` and the three backs): bit-identical to their
+  served twins (above; evidence E6229).
+- The single-GPU non-attention launchers: outputs bit-identical to μLLM's own launches of the same kernels on the same
+  inputs, 8 of 8 (the four MXFP8 GEMV shapes, the BF16 GEMV, SwiGLU-OAI, the LM head's logits, the per-row MoE).
+
+Not verified yet:
+
+- `attention/host.py`'s launches (checked against μLLM's argument lists on CPU only), the cross-GPU launches
+  (`comm/host.py`, `allreduce/host.py`, the backs' publish) over the TP16 transport (symmetric memory across the four
+  trays), the `step/` kernels, and the weight packers on the real checkpoint.
+- The two sp4 fronts as builds, and `control/step_control` and `dspark/markov` (NVRTC's SASS differs from nvcc's); the
+  executor uses none of them.
+- The executor end to end, on any GPU. vLLM also refuses an NVFP4 KV cache at TP16 before the workers start (its NVFP4
+  attention needs 16 query heads per KV head; TP16 has 4), so how prefill runs at TP16 is open.
 
 μLLM's host launch preparation for these kernels (one `main.cpp` per build, written against μLLM's runtime and
 tvm-ffi) is in the official's kernel cache and, as source, in mullm-dev at `7893c5d4ea` under
