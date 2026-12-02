@@ -207,6 +207,22 @@ class KVConnectorBase_V1(ABC):
         return False
 
     @classmethod
+    def loads_drafter_request_window(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        """Whether the connector's loads of a DFlash/DSpark drafter's KV cache
+        group fill only the blocks the request reads: those in the window
+        before the request's end (`DFlashSlidingWindowManager`'s hit rule),
+        which can start well past the window before the hit.
+
+        The KV cache manager then backs a load's drafter blocks only in that
+        window, so it never caches drafter blocks the load left unfilled.
+        Defaults to False: a load backs the drafter blocks in the window before
+        the hit, which a connector that loads them fills.
+        """
+        return False
+
+    @classmethod
     def supports_lookahead_block_hashes(
         cls, kv_transfer_config: "KVTransferConfig"
     ) -> bool:

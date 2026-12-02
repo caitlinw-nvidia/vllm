@@ -146,8 +146,16 @@ class KVCacheManager:
         metrics_collector: KVCacheMetricsCollector | None = None,
         watermark: float = 0.0,
         enable_mamba_shared_prefix_checkpoint: bool = False,
+        connector_loads_drafter_request_window: bool = False,
     ) -> None:
         self.max_model_len = max_model_len
+        # The KV connector loads a DFlash/DSpark drafter's KV only in the
+        # window before the request end
+        # (`KVConnectorBase_V1.loads_drafter_request_window`): its loads then
+        # back only those drafter blocks.
+        self.connector_loads_drafter_request_window = (
+            connector_loads_drafter_request_window
+        )
         # When unset, fall back to `max_model_len` so the recycling-aware cap
         # collapses to the prior (uncapped) admission behavior. The scheduler
         # always supplies the real value at runtime.
@@ -668,6 +676,11 @@ class KVCacheManager:
                 num_external_computed_tokens=num_external_computed_tokens,
                 num_tokens_main_model=num_tokens_main_model,
                 skip_zeroing_group_ids=skip_zeroing_group_ids,
+                num_request_tokens=(
+                    request.num_tokens
+                    if self.connector_loads_drafter_request_window
+                    else None
+                ),
             )
 
         new_blocks = self.coordinator.allocate_new_blocks(

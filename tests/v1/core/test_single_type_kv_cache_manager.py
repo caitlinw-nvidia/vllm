@@ -577,6 +577,48 @@ def test_dflash_window_load_holds_only_the_window(num_external_tokens):
 
 
 @pytest.mark.parametrize(
+    "passes_request_length",
+    [False, True],
+    ids=["connector-default", "connector-loads-request-window"],
+)
+@pytest.mark.parametrize(
+    ("num_request_tokens", "held_with_tail"),
+    [
+        (41, [8, 9]),  # the first draft reads tokens 34..40
+        (45, [9]),  # tokens 38..44: block 8 is never read
+        (52, []),  # tokens 45..51: no loaded block is read
+    ],
+)
+def test_dflash_window_load_backs_only_the_request_window(
+    passes_request_length, num_request_tokens, held_with_tail
+):
+    """Given the request length (the KV cache manager passes it for a connector
+    that loads only the request-end window), a 40-token load for a longer
+    request backs only the loaded blocks the request reads, those such a
+    connector fills; without it, the load's window."""
+    manager = new_dflash_window_manager(new_dflash_window_layer(), num_gpu_blocks=32)
+    num_free_blocks = manager.block_pool.get_num_free_blocks()
+
+    num_external_tokens = 40
+    manager.add_local_computed_blocks("r", [], 0, num_external_tokens)
+    manager.allocate_external_computed_blocks(
+        "r",
+        0,
+        num_external_tokens,
+        num_request_tokens=num_request_tokens if passes_request_length else None,
+    )
+
+    blocks = manager.req_to_blocks["r"]
+    held = [i for i, b in enumerate(blocks) if not b.is_null]
+    assert len(blocks) == num_external_tokens // 4
+    assert held == (held_with_tail if passes_request_length else [8, 9])
+    assert num_free_blocks - manager.block_pool.get_num_free_blocks() == len(held)
+    # The rest of the prompt backs its blocks past the load as before.
+    manager.allocate_new_blocks("r", num_request_tokens, num_request_tokens)
+    assert all(not b.is_null for b in manager.req_to_blocks["r"][10:])
+
+
+@pytest.mark.parametrize(
     ("num_target_tokens", "resident_blocks"),
     [
         (40, [8, 9]),  # the load's window

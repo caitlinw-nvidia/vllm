@@ -513,6 +513,7 @@ class SingleTypeKVCacheManager(ABC):
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
         num_tokens_main_model: int = 0,
+        num_request_tokens: int | None = None,
     ) -> None:
         """Allocate new blocks for external (KV-connector) computed tokens.
 
@@ -528,6 +529,10 @@ class SingleTypeKVCacheManager(ABC):
                 the load writes them after this step, which zeroing would race.
             num_tokens_main_model: The target-token end of the step this load
                 belongs to, as for `allocate_new_blocks`.
+            num_request_tokens: The length of the request the load belongs to,
+                passed only when the KV connector's loads depend on where the
+                request ends (`KVConnectorBase_V1.loads_drafter_request_window`);
+                managers whose loaded blocks do not depend on it ignore it.
 
         """
         num_total_computed_tokens = (
@@ -1437,6 +1442,10 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
     cached blocks only in `[L - sliding_window + 1, h)`: the drafter reads
     only past the last target token, and everything from `h` on is
     recomputed.
+
+    A KV-connector load that passes the request length (the connector loads
+    only that range, `KVConnectorBase_V1.loads_drafter_request_window`) also
+    leaves the blocks below the range null, so it backs only blocks it fills.
     """
 
     @dataclass(frozen=True, slots=True)
@@ -1525,6 +1534,47 @@ class DFlashSlidingWindowManager(SlidingWindowManager):
     def _num_unbacked_leading_blocks(self, num_tokens_main_model: int) -> int:
         # Draft steps read only from the tail below the target tokens.
         return max(num_tokens_main_model - self.tail_tokens, 0) // self.block_size
+
+    def allocate_external_computed_blocks(
+        self,
+        request_id: str,
+        num_local_computed_tokens: int,
+        num_external_computed_tokens: int,
+        record_for_zeroing: bool = True,
+        num_tokens_main_model: int = 0,
+        num_request_tokens: int | None = None,
+    ) -> None:
+        """Given `num_request_tokens`, also leave the loaded range's blocks
+        below the first block a request of that length reads null.
+
+        The KV cache manager passes the length only for a connector that loads
+        by this hit rule (`KVConnectorBase_V1.loads_drafter_request_window`),
+        which fills only `[L - sliding_window + 1, hit)`. The step's tail
+        (`num_tokens_main_model - tail_tokens`) can start below it when the
+        request ends well past the hit; the blocks in between would be backed,
+        never filled, and then cached under their hashes, where a later
+        request ending there would read them.
+        """
+        if num_request_tokens is not None and num_external_computed_tokens > 0:
+            num_computed_blocks = cdiv(
+                num_local_computed_tokens + num_external_computed_tokens,
+                self.block_size,
+            )
+            reach = self.sliding_window_reach(self.manager_config)
+            first_read_block = max(num_request_tokens - reach, 0) // self.block_size
+            req_blocks = self.req_to_blocks[request_id]
+            num_null_blocks = min(first_read_block, num_computed_blocks) - len(
+                req_blocks
+            )
+            req_blocks.extend([self._null_block] * max(num_null_blocks, 0))
+        super().allocate_external_computed_blocks(
+            request_id,
+            num_local_computed_tokens,
+            num_external_computed_tokens,
+            record_for_zeroing=record_for_zeroing,
+            num_tokens_main_model=num_tokens_main_model,
+            num_request_tokens=num_request_tokens,
+        )
 
     def get_num_blocks_to_reserve(self, request_id: str, num_tokens: int) -> int:
         # The request span bounds short prompts; in-flight tails bound long ones.
@@ -1704,6 +1754,7 @@ class CircularBufferManager(SingleTypeKVCacheManager):
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
         num_tokens_main_model: int = 0,
+        num_request_tokens: int | None = None,
     ) -> None:
         self._claim_ring_block(request_id, record_for_zeroing)
 
@@ -2942,6 +2993,7 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
         num_tokens_main_model: int = 0,
+        num_request_tokens: int | None = None,
     ) -> None:
         # Cross-attention does not use prefix caching / external KV loads.
         return
@@ -3082,6 +3134,7 @@ class HiSparseSourceManager(FullAttentionManager):
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
         num_tokens_main_model: int = 0,
+        num_request_tokens: int | None = None,
     ) -> None:
         if num_external_computed_tokens <= 0:
             return
@@ -3097,6 +3150,7 @@ class HiSparseSourceManager(FullAttentionManager):
             num_external_computed_tokens,
             record_for_zeroing,
             num_tokens_main_model,
+            num_request_tokens,
         )
         self.coordinator.update_import_reservation(
             request_id, len(self.req_to_blocks[request_id])
@@ -3288,6 +3342,7 @@ class HiSparseHotManager(_HiSparseAuxiliaryManager):
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
         num_tokens_main_model: int = 0,
+        num_request_tokens: int | None = None,
     ) -> None:
         self.require_hot(request_id)
 
@@ -3369,6 +3424,7 @@ class HiSparseResidentManager(_HiSparseAuxiliaryManager):
         num_external_computed_tokens: int,
         record_for_zeroing: bool = True,
         num_tokens_main_model: int = 0,
+        num_request_tokens: int | None = None,
     ) -> None:
         """Reserve a writable final page; earlier imported pages stay on host."""
         assert num_external_computed_tokens > 0

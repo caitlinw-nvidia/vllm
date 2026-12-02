@@ -5274,6 +5274,87 @@ def test_hybrid_cache_blocks_swa_tail_window_only():
             )
 
 
+@pytest.mark.parametrize(
+    "drafter_request_window",
+    [False, True],
+    ids=["connector-default", "connector-loads-request-window"],
+)
+def test_dflash_drafter_load_caches_only_drafter_kv_it_fills(drafter_request_window):
+    """An async KV-connector load of 40 tokens for a 46-token request: the
+    request reads drafter KV from token 39 (block 9) on. For a connector that
+    loads only that window (`loads_drafter_request_window`), the load backs
+    only that block, the one the connector fills, so no unfilled drafter block
+    is cached once the load completes."""
+    block_size = 4
+    spec = dict(block_size=block_size, num_kv_heads=1, head_size=1, dtype=torch.float32)
+    kv_cache_config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            new_kv_cache_group(["layer1"], AttentionSpec(**spec)),
+            new_kv_cache_group(
+                ["draft"],
+                _dflash_layer(sliding_window=8, num_speculative_tokens=2, **spec),
+            ),
+        ],
+    )
+    manager = make_kv_cache_manager(
+        kv_cache_config=kv_cache_config,
+        max_model_len=8192,
+        enable_caching=True,
+        hash_block_size=block_size,
+        connector_loads_drafter_request_window=drafter_request_window,
+    )
+    req = make_request("0", list(range(46)), block_size, sha256)
+    blocks = manager.allocate_slots(
+        req,
+        0,
+        num_external_computed_tokens=40,
+        delay_cache_blocks=True,
+    )
+    assert blocks is not None
+    target_ids, draft_ids = manager.get_block_ids(req.request_id)
+    assert len(target_ids) == len(draft_ids) == 10 and 0 not in target_ids
+    held = [i for i, block_id in enumerate(draft_ids) if block_id != 0]
+    assert held == ([9] if drafter_request_window else [8, 9])
+
+    # The load completes: its blocks are cached at the loaded length.
+    manager.cache_blocks(req, 40)
+    block_pool = manager.block_pool
+    cached = [
+        i
+        for i in range(10)
+        if block_pool.get_cached_block(req.block_hashes[i], [1]) is not None
+    ]
+    assert cached == held
+
+
+@pytest.mark.parametrize("declares", [False, True])
+def test_scheduler_passes_request_length_for_a_connector_that_declares_it(
+    declares, monkeypatch
+):
+    """The scheduler's KV cache manager passes the request length to external
+    loads only for a connector that declares `loads_drafter_request_window`
+    (default False)."""
+    from tests.v1.core.utils import create_scheduler
+    from vllm.distributed.kv_transfer.kv_connector.v1.example_connector import (
+        ExampleConnector,
+    )
+
+    if declares:
+        monkeypatch.setattr(
+            ExampleConnector,
+            "loads_drafter_request_window",
+            classmethod(lambda cls, kv_transfer_config: True),
+        )
+    scheduler = create_scheduler(use_kv_connector=True)
+    manager = scheduler.kv_cache_manager
+    assert manager.connector_loads_drafter_request_window is declares
+    assert (
+        not create_scheduler().kv_cache_manager.connector_loads_drafter_request_window
+    )
+
+
 @pytest.mark.parametrize(("num_shared_tokens", "num_held_blocks"), [(32, 3), (40, 2)])
 def test_dflash_drafter_hit_needs_cached_drafter_kv_only_in_its_window(
     num_shared_tokens, num_held_blocks

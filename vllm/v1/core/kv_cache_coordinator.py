@@ -229,6 +229,7 @@ class KVCacheCoordinator(ABC):
         num_external_computed_tokens: int,
         num_tokens_main_model: int,
         skip_zeroing_group_ids: tuple[int, ...] = (),
+        num_request_tokens: int | None = None,
     ) -> None:
         """Add the new computed blocks to the request. Optionally allocate new
             blocks for external computed tokens (if any).
@@ -242,6 +243,8 @@ class KVCacheCoordinator(ABC):
             num_tokens_main_model: The target-token end of this step.
             skip_zeroing_group_ids: Groups whose external-token blocks are
                 written by an async load and must not be zeroed.
+            num_request_tokens: The request's length, for managers whose
+                external-token blocks depend on where the request ends.
 
         """
         # A running request is already tracked in num_cached_block and won't
@@ -272,6 +275,7 @@ class KVCacheCoordinator(ABC):
                     num_external_computed_tokens,
                     record_for_zeroing=i not in skip_zeroing_group_ids,
                     num_tokens_main_model=num_tokens_main_model,
+                    num_request_tokens=num_request_tokens,
                 )
 
     def allocate_new_blocks(

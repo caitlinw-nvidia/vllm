@@ -400,6 +400,11 @@ class Scheduler(SchedulerInterface):
             enable_mamba_shared_prefix_checkpoint=(
                 self.cache_config.enable_mamba_shared_prefix_checkpoint
             ),
+            connector_loads_drafter_request_window=(
+                kv_transfer_config is not None
+                and self.connector is not None
+                and self.connector.loads_drafter_request_window(kv_transfer_config)
+            ),
         )
         # Mamba managers already account for their speculative state blocks.
         num_spec_decode_tokens = (
