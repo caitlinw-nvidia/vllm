@@ -39,6 +39,19 @@ _CONTIGUOUS_ALLOC_MIN_BLOCKS = 8
 _CONTIGUOUS_ALLOC_WINDOW_FACTOR = 4
 
 
+def _sorted_by_block_id(blocks: list[KVCacheBlock]) -> list[KVCacheBlock]:
+    """The contiguous allocation in ascending block-ID order.
+
+    Runs are picked longest first, so ID-adjacent pieces of one former run land
+    apart, and the LRU remainder follows them. Sorting the whole allocation
+    rejoins them: NIXL merges two descriptors only where the local and the
+    remote block IDs both step +1. A freed sorted allocation also returns to the
+    free queue as long runs, so the next allocation finds them again.
+    """
+    blocks.sort(key=lambda block: block.block_id)
+    return blocks
+
+
 class BlockHashToBlockMap:
     """Cache of blocks that are used for prefix caching, from block hash to
     one or more cached blocks of the pool.
@@ -811,12 +824,12 @@ class BlockPool:
                 break
             for block in run:
                 if len(ret) == num_blocks:
-                    return ret
+                    return _sorted_by_block_id(ret)
                 self.free_block_queue.remove(block)
                 ret.append(block)
 
         ret.extend(self.free_block_queue.popleft_n(num_blocks - len(ret)))
-        return ret
+        return _sorted_by_block_id(ret)
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
         """If a block is cached in `cached_block_hash_to_block`, we reset its hash

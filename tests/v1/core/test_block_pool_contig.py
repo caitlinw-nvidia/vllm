@@ -51,7 +51,22 @@ def test_contiguous_alloc_fills_remainder_from_lru_head():
 
     blocks = pool.get_new_blocks(8)
 
-    assert [block.block_id for block in blocks] == [4, 5, 6, 12, 13, 14, 1, 8]
+    # Runs [4..6] and [12, 13], then 14, 1, 8 from the LRU head; returned in
+    # block-ID order, which rejoins 12, 13 and 14.
+    assert [block.block_id for block in blocks] == [1, 4, 5, 6, 8, 12, 13, 14]
+
+
+def test_contiguous_alloc_sorts_whole_allocation():
+    # Two ID-adjacent runs of equal length, the higher one first in the queue:
+    # longest-first selection takes [9..12] then [5..8]; the sort rejoins them
+    # into one run of block IDs.
+    free_order = [14, *range(9, 13), 1, *range(5, 9), 3, 13, 2, 4]
+    pool = make_pool_with_free_order(free_order)
+    pool.use_contiguous_allocation = True
+
+    blocks = pool.get_new_blocks(8)
+
+    assert [block.block_id for block in blocks] == list(range(5, 13))
 
 
 def test_contiguous_alloc_preserves_queue_links_after_free():
@@ -98,7 +113,7 @@ def test_contiguous_alloc_keeps_unpinned_blocks_as_last_resort():
 
     allocated = pool.get_new_blocks(8)
 
-    assert [block.block_id for block in allocated] == ordinary_order
+    assert [block.block_id for block in allocated] == sorted(ordinary_order)
     assert not reused
 
     pool.get_new_blocks(1)
