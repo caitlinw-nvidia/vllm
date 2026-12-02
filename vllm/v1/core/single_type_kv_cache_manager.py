@@ -43,6 +43,15 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
+def _set_next_block_hint(block_pool: BlockPool, req_blocks: list[KVCacheBlock]) -> None:
+    """VLLM_KV_CONTIG_POOL: ask the pool to extend this request's last block."""
+    last = req_blocks[-1] if req_blocks else None
+    block_pool.next_block_hint = (
+        last.block_id + 1 if last is not None and not last.is_null else -1
+    )
+
+
 # Sentinel value in `MambaManager._tips` marking a cached tip that has already
 # been extended once (retained as a one-turn rollback fallback).
 _FALLBACK_TIP: Final = BlockHash(b"")
@@ -543,6 +552,8 @@ class SingleTypeKVCacheManager(ABC):
         ) - len(req_blocks)
         req_blocks.extend([self._null_block] * max(num_null_blocks, 0))
         num_new_blocks = max(0, num_computed_blocks - len(req_blocks))
+        if getattr(self.block_pool, "use_contiguous_pool", False):
+            _set_next_block_hint(self.block_pool, req_blocks)
         allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks)
         req_blocks.extend(allocated_blocks)
         if self._record_new_block_ids and record_for_zeroing:
@@ -590,6 +601,8 @@ class SingleTypeKVCacheManager(ABC):
         if num_new_blocks <= 0:
             return null_blocks + cow_blocks
         else:
+            if getattr(self.block_pool, "use_contiguous_pool", False):
+                _set_next_block_hint(self.block_pool, req_blocks)
             new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
             req_blocks.extend(new_blocks)
             if self._record_new_block_ids:

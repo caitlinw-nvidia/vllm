@@ -4,6 +4,8 @@ import weakref
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
+import numpy as np
+
 from vllm import envs
 from vllm.distributed.kv_events import (
     MEDIUM_GPU,
@@ -37,6 +39,53 @@ logger = init_logger(__name__)
 
 _CONTIGUOUS_ALLOC_MIN_BLOCKS = 8
 _CONTIGUOUS_ALLOC_WINDOW_FACTOR = 4
+
+
+class _FreeMapBlockQueue(FreeKVCacheBlockQueue):
+    """FreeKVCacheBlockQueue that also keeps a per-block-ID free bitmap
+    (VLLM_KV_CONTIG_POOL), so whole-pool run searches are vectorized."""
+
+    free_map: np.ndarray
+
+    def popleft(self) -> KVCacheBlock:
+        block = super().popleft()
+        self.free_map[block.block_id] = False
+        return block
+
+    def popleft_n(self, n: int) -> list[KVCacheBlock]:
+        ret = super().popleft_n(n)
+        for block in ret:
+            self.free_map[block.block_id] = False
+        return ret
+
+    def remove(self, block: KVCacheBlock) -> None:
+        super().remove(block)
+        self.free_map[block.block_id] = False
+
+    def append(self, block: KVCacheBlock) -> None:
+        super().append(block)
+        self.free_map[block.block_id] = True
+
+    def prepend_n(self, blocks: list[KVCacheBlock]) -> None:
+        super().prepend_n(blocks)
+        for block in blocks:
+            self.free_map[block.block_id] = True
+
+    def append_n(self, blocks: list[KVCacheBlock]) -> None:
+        super().append_n(blocks)
+        for block in blocks:
+            self.free_map[block.block_id] = True
+
+    def insert_before_cached(self, blocks: list[KVCacheBlock]) -> None:
+        super().insert_before_cached(blocks)
+        for block in blocks:
+            self.free_map[block.block_id] = True
+
+
+def _free_runs(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Start and end (exclusive) block IDs of every run of True in `mask`."""
+    edges = np.diff(np.concatenate(([0], mask.view(np.int8), [0])))
+    return np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)
 
 
 def _sorted_by_block_id(blocks: list[KVCacheBlock]) -> list[KVCacheBlock]:
@@ -167,6 +216,13 @@ class BlockPool:
                 "take contiguous block-ID runs where the free queue has them.",
                 _CONTIGUOUS_ALLOC_MIN_BLOCKS,
             )
+        # Whole-pool run search plus in-place extension of the allocating
+        # request (VLLM_KV_CONTIG_POOL; `enable_contiguous_pool`, called by the
+        # scheduler's KVCacheManager on its GPU pool). The single-type manager
+        # sets `next_block_hint` to the block ID after the request's last block
+        # right before it allocates.
+        self.use_contiguous_pool = False
+        self.next_block_hint = -1
         # All kv-cache blocks.
         self.blocks: list[KVCacheBlock] = [
             KVCacheBlock(idx, pool=self._weak_self) for idx in range(num_gpu_blocks)
@@ -717,11 +773,13 @@ class BlockPool:
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
-        if (
+        if self.use_contiguous_pool:
+            ret: list[KVCacheBlock] = self._get_contiguous_pool_blocks(num_blocks)
+        elif (
             not self.use_contiguous_allocation
             or num_blocks < _CONTIGUOUS_ALLOC_MIN_BLOCKS
         ):
-            ret: list[KVCacheBlock] = self.free_block_queue.popleft_n(num_blocks)
+            ret = self.free_block_queue.popleft_n(num_blocks)
         else:
             ret = self._get_contiguous_free_blocks(num_blocks)
 
@@ -791,6 +849,98 @@ class BlockPool:
                 self.free_block_queue.remove(block)
                 moved.append(block)
         self.free_block_queue.insert_before_cached(moved)
+
+    def enable_contiguous_pool(self) -> None:
+        """Turn on whole-pool contiguous allocation (VLLM_KV_CONTIG_POOL).
+
+        Implies contiguous allocation. The free queue keeps a per-block-ID free
+        bitmap from here on (same linked list; its subclass updates the map).
+        """
+        if self.use_contiguous_pool:
+            return
+        queue = self.free_block_queue
+        free_map = np.zeros(self.num_gpu_blocks, dtype=np.bool_)
+        for block in queue.iter_blocks_after(None):
+            free_map[block.block_id] = True
+        queue.__class__ = _FreeMapBlockQueue
+        assert isinstance(queue, _FreeMapBlockQueue)
+        queue.free_map = free_map
+        self.use_contiguous_allocation = True
+        self.use_contiguous_pool = True
+        logger.info(
+            "VLLM_KV_CONTIG_POOL=1: GPU KV allocations extend the request's last "
+            "block in place when free, else take the best-fitting contiguous "
+            "block-ID run of the whole pool (allocations of >= %d blocks; pool "
+            "of %d blocks, %d free).",
+            _CONTIGUOUS_ALLOC_MIN_BLOCKS,
+            self.num_gpu_blocks,
+            int(free_map.sum()),
+        )
+
+    def _take_block_run(self, start: int, count: int, out: list[KVCacheBlock]) -> None:
+        remove = self.free_block_queue.remove
+        blocks = self.blocks
+        for block_id in range(start, start + count):
+            block = blocks[block_id]
+            remove(block)
+            out.append(block)
+
+    def _get_contiguous_pool_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+        """VLLM_KV_CONTIG_POOL selection; returns blocks sorted by block ID.
+
+        1. Extend the allocating request in place: hint, hint+1, ... while free.
+        2. If >= _CONTIGUOUS_ALLOC_MIN_BLOCKS still needed: split the longest
+           free run in the middle when it holds twice the need, else the
+           smallest free run that holds them all (taken from its start), else
+           the longest runs first.
+        3. Anything left (small allocations, unpinned blocks kept for last):
+           the free queue's head, as without the flag.
+        """
+        queue = self.free_block_queue
+        assert isinstance(queue, _FreeMapBlockQueue)
+        mask = queue.free_map
+        if self._reuse_watchers:
+            # Blocks still watched for last-resort reuse never join a run.
+            mask = mask.copy()
+            mask[list(self._reuse_watchers)] = False
+        ret: list[KVCacheBlock] = []
+        need = num_blocks
+        hint = self.next_block_hint
+        self.next_block_hint = -1
+        if 0 < hint < self.num_gpu_blocks and mask[hint]:
+            end = min(hint + need, self.num_gpu_blocks)
+            stop = np.flatnonzero(~mask[hint:end])
+            count = int(stop[0]) if len(stop) else end - hint
+            self._take_block_run(hint, count, ret)
+            need -= count
+            if mask is not queue.free_map:
+                mask[hint : hint + count] = False
+        if need >= _CONTIGUOUS_ALLOC_MIN_BLOCKS:
+            starts, ends = _free_runs(mask)
+            lens = ends - starts
+            fits = lens >= need
+            big = int(lens.argmax()) if len(lens) else -1
+            if big >= 0 and lens[big] >= 2 * need:
+                # Split the longest run in the middle: the request can grow in
+                # place behind itself while others start before it.
+                self._take_block_run(
+                    int(starts[big] + (lens[big] - need) // 2), need, ret
+                )
+                need = 0
+            elif fits.any():
+                j = int(np.where(fits, lens, np.iinfo(lens.dtype).max).argmin())
+                self._take_block_run(int(starts[j]), need, ret)
+                need = 0
+            else:
+                for j in np.argsort(-lens, kind="stable"):
+                    if lens[j] < 2 or need == 0:
+                        break
+                    count = min(int(lens[j]), need)
+                    self._take_block_run(int(starts[j]), count, ret)
+                    need -= count
+        if need:
+            ret.extend(queue.popleft_n(need))
+        return _sorted_by_block_id(ret)
 
     def _get_contiguous_free_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         window_size = min(
