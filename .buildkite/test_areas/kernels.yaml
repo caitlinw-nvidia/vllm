@@ -345,6 +345,10 @@ steps:
   source_file_dependencies:
   - cmake/external_projects/deepgemm.cmake
   - vllm/models/minimax_m3/nvidia/
+  - vllm/model_executor/layers/fused_moe/deep_gemm_mega_moe.py
+  - vllm/model_executor/layers/fused_moe/prepare_megamoe.py
+  - vllm/model_executor/layers/fused_moe/router/gate_linear.py
+  - vllm/model_executor/layers/fused_moe/router/bf16x3_router_gemm_sm100.py
   - vllm/utils/deep_gemm.py
   - tests/models/test_minimax_m3_mega_moe.py
   commands:
@@ -942,6 +946,11 @@ steps:
   - vllm/models/muse_spark/nvidia/muse_moe_runner.py
   - tests/kernels/moe/muse_spark_utils.py
   - tests/kernels/moe/test_muse_spark_trtllm_moe.py
+  - vllm/model_executor/layers/fused_moe/prepare_megamoe.py
+  - vllm/model_executor/layers/fused_moe/router/gate_linear.py
+  - tests/kernels/quantization/test_nvfp4_per_token_skip_zero_fill.py
+  - tests/kernels/moe/test_prepare_megamoe_row_staging.py
+  - tests/kernels/moe/test_megamoe_fused_routing.py
   commands:
     - nvidia-smi
     - python3 examples/basic/offline_inference/chat.py
@@ -975,6 +984,9 @@ steps:
     - pytest -v -s tests/kernels/moe/test_flashinfer.py
     - pytest -v -s tests/kernels/moe/test_trtllm_nvfp4_moe.py
     - pytest -v -s tests/kernels/mamba/test_gdn_prefill_cutedsl.py
+    - pytest -v -s tests/kernels/quantization/test_nvfp4_per_token_skip_zero_fill.py
+    - pytest -v -s tests/kernels/moe/test_prepare_megamoe_row_staging.py
+    - pytest -v -s tests/kernels/moe/test_megamoe_fused_routing.py
   mirror:
     amd:
       automatic_shard: true
