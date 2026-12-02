@@ -46,7 +46,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer_engine_regis
     SharedMooncakeTransferEngine,
     get_shared_transfer_engine,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import rdma_utils
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store import (
+    fast_lookup,
+    rdma_utils,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (  # noqa: E501
     ExternalCachedBlockPool,
     MooncakeStoreCoordinator,
@@ -1536,6 +1539,10 @@ class MooncakeStoreWorker:
     # Bare workers built with __new__ in tests read this default.
     _reuse_pd_transfer_engine: bool = False
 
+    # VLLM_MOONCAKE_STORE_FAST_LOOKUP (fast_lookup.py): set in __init__ when
+    # engaged.
+    _fast_lookup: fast_lookup.FastLookup | None = None
+
     @staticmethod
     def _create_mem_pool(
         extra_config: dict[str, Any], model_config: ModelConfig
@@ -1790,6 +1797,23 @@ class MooncakeStoreWorker:
                 self._lookup_key_prefixes,
                 self._record_kv_connector_operation,
             )
+        if fast_lookup.enabled():
+            # The lookup without its per-block Python where the generic path
+            # reduces to a prefix run.
+            self._fast_lookup, why = fast_lookup.plan(self)
+            if self._fast_lookup is None:
+                logger.warning(
+                    "%s=1 set but off: %s; generic lookup", fast_lookup.ENV, why
+                )
+            else:
+                logger.info(
+                    "%s=1: fast store lookup for group %d (block %d, %d key "
+                    "prefix(es)); same keys and hits as the generic path",
+                    fast_lookup.ENV,
+                    self._fast_lookup.group_id,
+                    self._fast_lookup.block_size,
+                    len(self._fast_lookup.prefixes),
+                )
 
     def _select_store_layout(
         self, extra_config: dict[str, Any]
@@ -2536,6 +2560,9 @@ class MooncakeStoreWorker:
         if not block_hashes or token_len <= 0:
             return MooncakeLookupResult(0)
 
+        if self._fast_lookup is not None:
+            return self._lookup_prefix_run(num_tokens, token_len, block_hashes)
+
         # Build per-(group, hash) candidate keys expanded across rank namespaces.
         # candidate_meta stores (group, hash_bytes, end_token) for each key slice.
         candidate_keys: list[str] = []
@@ -2679,6 +2706,81 @@ class MooncakeStoreWorker:
             load_masks,
         )
 
+    def _lookup_prefix_run(
+        self,
+        num_tokens: int,
+        token_len: int,
+        block_hashes: Sequence[BlockHash],
+    ) -> MooncakeLookupResult | None:
+        """VLLM_MOONCAKE_STORE_FAST_LOOKUP (fast_lookup.py): `lookup` for one
+        full-attention group whose block size is the hash block size and the
+        store chunk size. Same keys to the store and the same result; no
+        per-block Python."""
+        fl = self._fast_lookup
+        assert fl is not None
+        n = min(len(block_hashes), token_len // fl.block_size)
+        if n <= 0:
+            return MooncakeLookupResult(0)
+        candidate_keys = fast_lookup.build_keys(fl, block_hashes, n)
+        lookup_start = time.perf_counter()
+        try:
+            res = self.store_service.lookup_exists(
+                candidate_keys, self.store.batch_is_exist
+            )
+        except Exception as e:
+            self._record_kv_connector_operation(
+                "lookup_exists",
+                time.perf_counter() - lookup_start,
+                len(candidate_keys),
+                status="error",
+                num_failed_keys=len(candidate_keys),
+            )
+            logger.error("Remote connection failed in lookup: %s", e)
+            return None
+        failed_keys = sum(value < 0 for value in res) if min(res) < 0 else 0
+        status = "ok"
+        if failed_keys:
+            status = (
+                "error" if failed_keys == len(candidate_keys) else "partial_failure"
+            )
+        self._record_kv_connector_operation(
+            "lookup_exists",
+            time.perf_counter() - lookup_start,
+            len(candidate_keys),
+            status=status,
+            num_failed_keys=failed_keys,
+        )
+        if failed_keys:
+            return None
+
+        run = fast_lookup.present_run(res, n, len(fl.prefixes))
+        hit_length = fast_lookup.hit_tokens(fl, run, token_len)
+        if hit_length >= num_tokens:
+            usable_length = self.coord.align_lookup_length(num_tokens - 1)
+            if usable_length <= 0:
+                return MooncakeLookupResult(0)
+            hit_length = fast_lookup.hit_tokens(fl, run, usable_length)
+        if hit_length <= 0:
+            return MooncakeLookupResult(0)
+        # The tail-key boundary needs only the hit's last block and the group's
+        # load mask, which covers every block of a full-attention hit.
+        tail_hash = bytes(block_hashes[hit_length // self.hash_block_size - 1])
+        load_masks = tuple(
+            [True] * (hit_length // fl.block_size) if g == fl.group_id else []
+            for g in range(len(self.token_dbs))
+        )
+        return MooncakeLookupResult(
+            hit_length,
+            self._tail_key_boundaries(
+                block_hashes,
+                hit_length,
+                ExternalCachedBlockPool(
+                    self.hash_block_size, {(fl.group_id, tail_hash)}
+                ),
+                load_masks,
+            ),
+        )
+
     def _tail_key_boundaries(
         self,
         block_hashes: Sequence[BlockHash],
@@ -2801,6 +2903,9 @@ class LookupKeyServer:
 
         self.store_worker = store_worker
         self.running = True
+        # VLLM_MOONCAKE_STORE_FAST_LOOKUP (fast_lookup.py): worker-side lookup
+        # time.
+        server_stats = fast_lookup.ServerStats() if fast_lookup.enabled() else None
 
         def process_request():
             while self.running:
@@ -2808,6 +2913,7 @@ class LookupKeyServer:
                 msg_type = bytes(all_frames[0])
 
                 if msg_type == LOOKUP_MSG:
+                    lookup_start = time.perf_counter()
                     num_tokens = int.from_bytes(all_frames[1], byteorder="big")
                     hash_len = int.from_bytes(all_frames[2], byteorder="big")
                     blob = all_frames[3].buffer
@@ -2819,6 +2925,8 @@ class LookupKeyServer:
                             if result is None
                             else encode_lookup_response(result)
                         )
+                        if server_stats is not None:
+                            server_stats.note(time.perf_counter() - lookup_start)
                     except Exception:
                         logger.exception("Mooncake prefix lookup failed")
                         self.socket.send(RESP_ERR)
@@ -2940,6 +3048,17 @@ class LookupKeyClient:
             threading.BoundedSemaphore(prefetch_limit) if prefetch_limit > 0 else None
         )
         self._lookup_ttl_s = extra_config.get("lookup_prefetch_ttl_s", 2.0)
+        # VLLM_MOONCAKE_STORE_FAST_LOOKUP (fast_lookup.py): run synchronous
+        # lookups on the calling thread until a lookup is first sent
+        # non-blocking or prefetched (then the executor thread may hold the REQ
+        # socket).
+        self._inline_lookups = fast_lookup.enabled()
+        if self._inline_lookups:
+            logger.info(
+                "%s=1: synchronous store lookups run on the scheduler thread; "
+                "non-blocking ones keep the executor",
+                fast_lookup.ENV,
+            )
 
     def _wait_for_socket(self, event: int, deadline: float) -> None:
         remaining_ms = int((deadline - time.monotonic()) * 1000)
@@ -2975,6 +3094,11 @@ class LookupKeyClient:
     ) -> MooncakeLookupResult | None:
         """If non_block is True, will return None until the result is ready,
         then cache it until expiry or discard()."""
+        if self._inline_lookups:
+            if non_block:
+                self._inline_lookups = False  # the executor may now hold the socket
+            elif not self._lookups:
+                return self._lookup_inline(req_id, num_tokens, block_hashes)
         now = time.monotonic()
         signature = _lookup_signature(num_tokens, block_hashes)
         state = self._lookups.get(req_id)
@@ -3021,6 +3145,23 @@ class LookupKeyClient:
             self.discard(req_id)
         return result
 
+    def _lookup_inline(
+        self, req_id: str, num_tokens: int, block_hashes: list[BlockHash]
+    ) -> MooncakeLookupResult:
+        """VLLM_MOONCAKE_STORE_FAST_LOOKUP: a synchronous lookup on this thread,
+        under the same breaker and deadline as the executor path."""
+        if not self.circuit_breaker.allow():
+            return MooncakeLookupResult(0)
+        deadline = time.monotonic() + self._lookup_timeout_s
+        try:
+            result = self._lookup(num_tokens, list(block_hashes), deadline)
+        except Exception as e:
+            self.circuit_breaker.record_failure()
+            logger.error("Mooncake lookup failed for %s: %s", req_id, e)
+            return MooncakeLookupResult(0)
+        self.circuit_breaker.record_success()
+        return result
+
     def prefetch(
         self, req_id: str, num_tokens: int, block_hashes: list[BlockHash]
     ) -> bool:
@@ -3031,6 +3172,7 @@ class LookupKeyClient:
         slots = self._prefetch_slots
         if slots is None or not slots.acquire(blocking=False):
             return False
+        self._inline_lookups = False  # the executor may now hold the socket
         if not self.circuit_breaker.allow():
             slots.release()
             return False

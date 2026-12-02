@@ -259,6 +259,8 @@ if TYPE_CHECKING:
     VLLM_MOONCAKE_BOOTSTRAP_PORT: int = 8998
     VLLM_MOONCAKE_STORE_TIER_LOG: bool = False
     VLLM_MOONCAKE_STORE_SELECTIVE_LEASE: bool = False
+    VLLM_MOONCAKE_STORE_FAST_LOOKUP: bool = False
+    VLLM_MOONCAKE_STORE_FAST_LOOKUP_LOG_S: float = 60.0
     VLLM_MOONCAKE_LOAD_RECV_THREADS: int = 1
     VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO: float = 0.9
     MOONCAKE_PREFERRED_SEGMENT: str | None = None
@@ -1925,6 +1927,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_MOONCAKE_STORE_SELECTIVE_LEASE", "False").lower()
         in ("true", "1")
     ),
+    # Prefix lookups without per-block Python where the store layout reduces
+    # to a prefix run (one full-attention group, block size == hash block
+    # size == store chunk size), and synchronous lookups on the scheduler
+    # thread. Other layouts keep the generic lookup.
+    "VLLM_MOONCAKE_STORE_FAST_LOOKUP": lambda: (
+        os.getenv("VLLM_MOONCAKE_STORE_FAST_LOOKUP", "False").lower() in ("true", "1")
+    ),
+    # Interval of the worker-side lookup time line under
+    # VLLM_MOONCAKE_STORE_FAST_LOOKUP.
+    "VLLM_MOONCAKE_STORE_FAST_LOOKUP_LOG_S": lambda: float(
+        os.getenv("VLLM_MOONCAKE_STORE_FAST_LOOKUP_LOG_S", "60")
+    ),
     # Number of parallel KV-load receive threads per worker rank. Lets the
     # per-request control overhead (Python prep + master key lookup) of one
     # request overlap with the RDMA transfer of another, keeping the transfer
@@ -2677,6 +2691,9 @@ def compile_factors() -> dict[str, object]:
         "VLLM_SHORT_PREFILL_SLOT_RECHECK_JITTER",
         "VLLM_SHORT_PREFILL_SLOT_MAX_LOOKUPS",
         "VLLM_SHORT_PREFILL_SLOT_LOG_S",
+        # Changes how the Mooncake store looks up prefixes, not generated code.
+        "VLLM_MOONCAKE_STORE_FAST_LOOKUP",
+        "VLLM_MOONCAKE_STORE_FAST_LOOKUP_LOG_S",
         "LOCAL_RANK",
         "CUDA_VISIBLE_DEVICES",
         "NO_COLOR",
