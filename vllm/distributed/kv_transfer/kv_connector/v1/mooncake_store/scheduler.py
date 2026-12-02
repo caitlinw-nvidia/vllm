@@ -7,6 +7,7 @@
 
 from collections.abc import Sequence
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import get_max_offload_tokens
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.coordinator import (
@@ -271,6 +272,11 @@ class MooncakeStoreScheduler:
             kvpool_cached_tokens=num_external_hit_tokens,
             can_load=False,
             tail_key_boundaries=lookup_result.tail_key_boundaries,
+            # The worker's lookup used this length (the client passes
+            # `request.num_tokens`), so the load verifies the same blocks.
+            num_request_tokens=(
+                request.num_tokens if envs.VLLM_DFLASH_DRAFT_KV_TAIL else 0
+            ),
         )
 
         return need_to_allocate, self.load_async

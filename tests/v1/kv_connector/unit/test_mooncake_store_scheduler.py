@@ -1138,6 +1138,68 @@ def test_full_external_hit_keeps_kvpool_cached_tokens_block_aligned():
     assert load_spec.kvpool_cached_tokens % 16 == 0
 
 
+@pytest.mark.parametrize("drafter_kv_tail", [False, True], ids=["off", "on"])
+def test_load_spec_carries_the_request_length_for_drafter_kv_tail(
+    drafter_kv_tail, monkeypatch
+):
+    """With VLLM_DFLASH_DRAFT_KV_TAIL=1 the load's masks reuse the request
+    length the lookup used; without it they ignore the length (0)."""
+    if drafter_kv_tail:
+        monkeypatch.setenv("VLLM_DFLASH_DRAFT_KV_TAIL", "1")
+    else:
+        monkeypatch.delenv("VLLM_DFLASH_DRAFT_KV_TAIL", raising=False)
+    scheduler = _make_bare_scheduler()
+    scheduler.load_async = True
+    scheduler.client = _StubLookupClient(hit_tokens=32)
+    request = SimpleNamespace(
+        request_id="req-0",
+        num_tokens=48,
+        block_hashes=[b"h0", b"h1", b"h2"],
+    )
+    assert scheduler.get_num_new_matched_tokens(request, num_computed_tokens=16) == (
+        16,
+        True,
+    )
+    assert scheduler.load_specs["req-0"].num_request_tokens == (
+        48 if drafter_kv_tail else 0
+    )
+
+
+@pytest.mark.parametrize("drafter_kv_tail", [False, True], ids=["off", "on"])
+def test_store_declares_drafter_request_window_loads(drafter_kv_tail, monkeypatch):
+    """Under VLLM_DFLASH_DRAFT_KV_TAIL=1 the store's loads fill only the drafter's
+    request-end window, so it declares `loads_drafter_request_window`, alone or
+    in a MultiConnector (any child that declares it)."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import (
+        MooncakeStoreConnector,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
+
+    if drafter_kv_tail:
+        monkeypatch.setenv("VLLM_DFLASH_DRAFT_KV_TAIL", "1")
+    else:
+        monkeypatch.delenv("VLLM_DFLASH_DRAFT_KV_TAIL", raising=False)
+    store = KVTransferConfig(kv_connector="MooncakeStoreConnector", kv_role="kv_both")
+    assert MooncakeStoreConnector.loads_drafter_request_window(store) is drafter_kv_tail
+
+    def multi(*names: str) -> KVTransferConfig:
+        return KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    {"kv_connector": name, "kv_role": "kv_both"} for name in names
+                ]
+            },
+        )
+
+    pair = multi("NixlConnector", "MooncakeStoreConnector")
+    assert MultiConnector.loads_drafter_request_window(pair) is drafter_kv_tail
+    assert not MultiConnector.loads_drafter_request_window(multi("NixlConnector"))
+
+
 def test_full_external_hit_with_full_local_hit_skips_load():
     # When local prefix cache already covers the block-aligned external hit,
     # there is nothing for the connector to load. The pre-fix behavior would

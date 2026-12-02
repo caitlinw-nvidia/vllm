@@ -5625,6 +5625,75 @@ def test_lookup_applies_swa_mask_before_accessing_hashes():
     assert accessed_before_rpc == [3, 7, 11, 3, 7, 11]
 
 
+@pytest.mark.parametrize("draft_kv_tail", [False, True])
+def test_lookup_dflash_drafter_reads_only_the_window_before_the_request_end(
+    draft_kv_tail, monkeypatch
+):
+    """A request far longer than a stored prefix reads no drafter KV in it.
+    With VLLM_DFLASH_DRAFT_KV_TAIL=1 the lookup keeps the whole prefix and
+    probes the drafter's keys only from the window before the request end;
+    without it the hit needs the drafter's window before the hit."""
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        DFlashSlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec
+
+    if draft_kv_tail:
+        monkeypatch.setenv("VLLM_DFLASH_DRAFT_KV_TAIL", "1")
+    else:
+        monkeypatch.delenv("VLLM_DFLASH_DRAFT_KV_TAIL", raising=False)
+    worker = _make_bare_worker(block_size=16)
+    spec = AttentionSpec(block_size=16, num_kv_heads=8, head_size=64, dtype=None)
+    worker._kv_cache_groups = [
+        make_kv_cache_group(["target"], spec),
+        make_kv_cache_group(
+            ["drafter"],
+            spec,
+            DFlashSlidingWindowManager,
+            DFlashSlidingWindowManager.config(sliding_window=32),
+        ),
+    ]
+    worker.token_dbs = [
+        ChunkedTokenDatabase(
+            KeyMetadata("test-model", 0, 0, 0, 0, group_id=group_id),
+            chunk_size=16,
+            hash_block_size=16,
+        )
+        for group_id in range(2)
+    ]
+    worker.coord = mooncake_store_worker.MooncakeStoreCoordinator(
+        worker._kv_cache_groups, scheduler_block_size=16, hash_block_size=16
+    )
+    _refresh_group_tp_replication_factors(worker)
+
+    # A 200-token request whose first 128 tokens are stored for the target
+    # only (no stored prompt ended there, so no drafter keys).
+    block_hashes = _hashes(*(f"h{i}".encode() for i in range(12)))
+    stored = {
+        worker.token_dbs[0].store_layout.key_for(0, block_hashes[i]) for i in range(8)
+    }
+    probed: list[str] = []
+
+    def exists(keys):
+        probed.extend(keys)
+        return [int(key in stored) for key in keys]
+
+    worker.store.batch_is_exist.side_effect = exists
+
+    result = worker.lookup(200, block_hashes)
+    assert result is not None
+
+    drafter_probes = [key for key in probed if "@group:1@" in key]
+    if draft_kv_tail:
+        assert result.hit_length == 128
+        # Blocks from (200 - 31) // 16 = 10 on only.
+        assert len(drafter_probes) == 2
+    else:
+        # The drafter's window before the hit is missing: the hit drops below it.
+        assert result.hit_length == 96
+        assert len(drafter_probes) == 12
+
+
 # ---------------------------------------------------------------------------
 # register_kv_caches tests
 # ---------------------------------------------------------------------------

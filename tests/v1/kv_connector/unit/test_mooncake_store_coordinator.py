@@ -15,6 +15,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.data import (
 )
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     MambaManager,
     SlidingWindowManager,
@@ -629,3 +630,82 @@ def test_dsv4_five_group_store_lookup_round_trip():
         cached_block_pool=ExternalCachedBlockPool(coord.hash_block_size, exists),
     )
     assert hit == token_len
+
+
+# ----- DFlash/DSpark drafter: hits read only the window before the request end -----
+
+
+def _dflash(block_size=16, sliding_window=32):
+    return DFlashSlidingWindowManager.layer_config(
+        _attn_spec(block_size),
+        sliding_window=sliding_window,
+        num_speculative_tokens=3,
+    )
+
+
+def _target_and_drafter():
+    groups = [
+        _group(["target"], _full(16)),
+        _group(["drafter"], _dflash(16, 32)),
+    ]
+    return _make_coord(groups, hash_block_size=16)
+
+
+def test_dflash_store_hit_on_shared_prefix_needs_no_drafter_kv():
+    """A request far longer than a stored prefix reads no drafter KV in it, so
+    the hit keeps the whole prefix."""
+    coord = _target_and_drafter()
+    hs = _hashes(8)
+    # Only the target's keys: no stored prompt ended inside this prefix.
+    cmap = ExternalCachedBlockPool(16, {(0, bytes(h)) for h in hs})
+
+    masks, hit = coord.find_longest_cache_hit(hs, 128, cmap, num_request_tokens=1000)
+    assert hit == 128
+    assert masks[0] == [True] * 8
+    assert not any(masks[1])
+
+    # Without the request length the hit needs the drafter's window before
+    # itself, which no stored prompt left: it drops below that window.
+    _, hit = coord.find_longest_cache_hit(hs, 128, cmap)
+    assert hit == 96
+
+
+def test_dflash_store_hit_cut_at_missing_window_block():
+    """Drafter blocks in [L - sliding_window + 1, hit) must be stored."""
+    coord = _target_and_drafter()
+    hs = _hashes(8)
+    present = {(0, bytes(h)) for h in hs} | {(1, bytes(hs[6]))}
+    cmap = ExternalCachedBlockPool(16, present)
+    # L = 130 reads from token 99 (block 6): block 7 is missing, so the hit
+    # stops at block 7.
+    masks, hit = coord.find_longest_cache_hit(hs, 128, cmap, num_request_tokens=130)
+    assert hit == 112
+    assert masks[1] == [False] * 6 + [True]
+
+
+def test_dflash_load_mask_follows_request_length():
+    coord = _target_and_drafter()
+    hs = _hashes(8)
+    # L = 150 reads from token 119: only block 7 of the drafter is loaded.
+    masks = coord.load_mask(hs, token_len=128, num_request_tokens=150)
+    assert masks[0] == [True] * 8
+    assert masks[1] == [False] * 7 + [True]
+    # Without it the window before the hit itself is loaded (blocks 6 and 7).
+    assert coord.load_mask(hs, token_len=128)[1] == [False] * 6 + [True, True]
+    # The lookup and the load agree for the same length.
+    lookup_masks, hit = coord.find_longest_cache_hit(
+        hs, 128, ExternalCachedBlockPool(16), num_request_tokens=150
+    )
+    assert hit == 128
+    assert lookup_masks == masks
+
+
+def test_dflash_lookup_mask_skips_blocks_before_request_window():
+    coord = _target_and_drafter()
+    masks = coord.lookup_mask(128, num_request_tokens=150)
+    assert masks[0] is None
+    assert masks[1] == [False] * 7 + [True]
+    # A request ending inside the prefix keeps every block a hit may read.
+    assert coord.lookup_mask(128, num_request_tokens=40)[1] == [True] * 8
+    # Unchanged without the request length.
+    assert coord.lookup_mask(128) == (None, None)

@@ -301,6 +301,22 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         )
 
     @classmethod
+    def loads_drafter_request_window(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        # Any child: a load backed for that child's narrower window must not
+        # leave blocks it skips backed and unfilled. A child that fills more
+        # loses nothing the request reads; its extra pages land in null blocks.
+        children = [
+            KVTransferConfig(**{"engine_id": kv_transfer_config.engine_id, **c})
+            for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+        ]
+        return any(
+            KVConnectorFactory.get_connector_class(c).loads_drafter_request_window(c)
+            for c in children
+        )
+
+    @classmethod
     def _get_connector_classes_and_configs(
         cls, vllm_config: "VllmConfig"
     ) -> list[tuple[type[KVConnectorBaseType], "VllmConfig"]]:

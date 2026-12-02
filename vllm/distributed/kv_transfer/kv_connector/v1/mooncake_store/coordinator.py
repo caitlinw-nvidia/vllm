@@ -16,6 +16,7 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_dcp_kv_block_size,
 )
 from vllm.v1.core.single_type_kv_cache_manager import (
+    DFlashSlidingWindowManager,
     FullAttentionManager,
     SlidingWindowManager,
 )
@@ -169,13 +170,22 @@ class MooncakeStoreCoordinator:
         block_hashes: Sequence[BlockHash],
         max_length: int,
         cached_block_pool: ExternalCachedBlockPool,
+        num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[bool], ...], int]:
         """Returns `(load_mask_per_group, hit_length)`. `mask[g][i]` is True iff
         group `g` populates physical block `i` (e.g. SWA and Mamba tail-only);
         recv-side callers skip False slots.
+
+        `num_request_tokens` is the request's length, for managers whose hit
+        rule depends on where it ends (a DFlash/DSpark drafter reads only the
+        window before the request end). The lookup and the load of one request
+        must pass the same value; `None` keeps each manager's default.
         """
         blocks_per_group, hit_length = self._find_hit_blocks(
-            block_hashes, max_length, cached_block_pool
+            block_hashes,
+            max_length,
+            cached_block_pool,
+            num_request_tokens=num_request_tokens,
         )
         masks = tuple(
             [blk is not cached_block_pool.null_block for blk in blocks]
@@ -187,15 +197,18 @@ class MooncakeStoreCoordinator:
         self,
         block_hashes: Sequence[BlockHash],
         token_len: int,
+        num_request_tokens: int | None = None,
     ) -> tuple[list[bool], ...]:
         """Per-group load masks: `mask[g][i]` is True iff group `g`'s
         spec would populate physical block `i` at length `token_len`
-        (e.g. SWA / Mamba tail-only).
+        (e.g. SWA / Mamba tail-only), for a request of `num_request_tokens`
+        tokens (see `find_longest_cache_hit`).
         """
         masks, _ = self.find_longest_cache_hit(
             block_hashes,
             token_len,
             ExternalCachedBlockPool(self.hash_block_size),
+            num_request_tokens=num_request_tokens,
         )
         return masks
 
@@ -228,19 +241,37 @@ class MooncakeStoreCoordinator:
     def lookup_mask(
         self,
         aligned_token_len: int,
+        num_request_tokens: int | None = None,
     ) -> tuple[list[bool] | None, ...]:
         """Per-group lookup masks.
 
         `mask[g][i]` is True iff physical block `i` of group `g` should be
         looked up as an aligned hit boundary. `None` is the all-True
-        sentinel.
+        sentinel. With `num_request_tokens`, a DFlash/DSpark drafter group
+        skips the blocks below the window before the request end, which the
+        request never reads.
         """
-        return self._reachable_masks(
+        masks = self._reachable_masks(
             aligned_token_len,
             0,
             retention_interval=None,
             num_prompt_tokens=None,
         )
+        if num_request_tokens is None:
+            return masks
+        restricted: list[list[bool] | None] = []
+        for group, mask in zip(self.kv_cache_groups, masks, strict=True):
+            if not issubclass(group.manager_cls, DFlashSlidingWindowManager):
+                restricted.append(mask)
+                continue
+            first = _first_read_block(
+                num_request_tokens, group.block_size, group.manager_config
+            )
+            num_blocks = aligned_token_len // group.block_size
+            restricted.append(
+                [i >= first and (mask is None or mask[i]) for i in range(num_blocks)]
+            )
+        return tuple(restricted)
 
     def _reachable_masks(
         self,
@@ -296,6 +327,7 @@ class MooncakeStoreCoordinator:
         block_hashes: Sequence[BlockHash],
         max_length: int,
         cached_block_pool: ExternalCachedBlockPool,
+        num_request_tokens: int | None = None,
     ) -> tuple[tuple[list[KVCacheBlock], ...], int]:
         """Converge registered managers' hits as in HybridKVCacheCoordinator."""
         alignment_tokens = (
@@ -314,6 +346,7 @@ class MooncakeStoreCoordinator:
                 block_size=block_size,
                 manager_config=manager_config,
                 alignment_tokens=alignment_tokens,
+                num_request_tokens=num_request_tokens,
             )
             num_groups = len(self.kv_cache_groups)
             blocks_by_group: list[list[KVCacheBlock]] = [[] for _ in range(num_groups)]
@@ -347,6 +380,7 @@ class MooncakeStoreCoordinator:
                     block_size=block_size,
                     manager_config=manager_config,
                     alignment_tokens=alignment_tokens,
+                    num_request_tokens=num_request_tokens,
                 )
                 curr_hit_length = _new_hit_length
                 for gid, blocks in zip(group_ids, hit_blocks, strict=True):
@@ -374,6 +408,18 @@ class MooncakeStoreCoordinator:
             tuple(blks if blks is not None else [] for blks in hit_blocks_by_group),
             hit_length,
         )
+
+
+def _first_read_block(
+    num_request_tokens: int, block_size: int, manager_config: ManagerConfig
+) -> int:
+    """The first block a DFlash/DSpark drafter group reads for a request of
+    `num_request_tokens` tokens, as `DFlashSlidingWindowManager`'s hit rule
+    counts it."""
+    reach = DFlashSlidingWindowManager.sliding_window_reach(
+        _coverage_config(manager_config)
+    )
+    return max(num_request_tokens - reach, 0) // block_size
 
 
 def _coverage_config(config: ManagerConfig) -> ManagerConfig:

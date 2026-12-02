@@ -261,6 +261,7 @@ if TYPE_CHECKING:
     VLLM_MOONCAKE_STORE_SELECTIVE_LEASE: bool = False
     VLLM_MOONCAKE_STORE_FAST_LOOKUP: bool = False
     VLLM_MOONCAKE_STORE_FAST_LOOKUP_LOG_S: float = 60.0
+    VLLM_DFLASH_DRAFT_KV_TAIL: bool = False
     VLLM_MOONCAKE_LOAD_RECV_THREADS: int = 1
     VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO: float = 0.9
     MOONCAKE_PREFERRED_SEGMENT: str | None = None
@@ -1940,6 +1941,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_MOONCAKE_STORE_FAST_LOOKUP_LOG_S": lambda: float(
         os.getenv("VLLM_MOONCAKE_STORE_FAST_LOOKUP_LOG_S", "60")
     ),
+    # DFlash/DSpark drafter KV is read only in the window before the request
+    # end (DFlashSlidingWindowManager's hit rule). With 1, the Mooncake store's
+    # lookups and loads pass the request length, so its hits need drafter KV
+    # only there, and a KV-connector load backs drafter blocks only there.
+    "VLLM_DFLASH_DRAFT_KV_TAIL": lambda: (
+        os.getenv("VLLM_DFLASH_DRAFT_KV_TAIL", "0") == "1"
+    ),
     # Number of parallel KV-load receive threads per worker rank. Lets the
     # per-request control overhead (Python prep + master key lookup) of one
     # request overlap with the RDMA transfer of another, keeping the transfer
@@ -2704,6 +2712,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_MOONCAKE_STORE_FAST_LOOKUP_LOG_S",
         # Changes when a step's output becomes ready, not generated code.
         "VLLM_OUTPUT_WAITS_FOR_DRAFTER",
+        # Changes which drafter KV store hits and loads use, not generated code.
+        "VLLM_DFLASH_DRAFT_KV_TAIL",
         "LOCAL_RANK",
         "CUDA_VISIBLE_DEVICES",
         "NO_COLOR",

@@ -19,6 +19,7 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.kv_transfer import KVCacheAccess
 from vllm.distributed.kv_events import (
@@ -160,6 +161,13 @@ class MooncakeStoreConnector(KVConnectorBase_V1, SupportsHMA):
                 "Sleep with NVLink Fabric is not supported yet."
             )
         return True
+
+    @classmethod
+    def loads_drafter_request_window(cls, kv_transfer_config: KVTransferConfig) -> bool:
+        # VLLM_DFLASH_DRAFT_KV_TAIL: lookups and loads pass the request length,
+        # so a DFlash/DSpark drafter group's loads fill only the window before
+        # the request end.
+        return envs.VLLM_DFLASH_DRAFT_KV_TAIL
 
     @staticmethod
     def _validate_kv_cache_config(
