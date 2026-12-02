@@ -12,10 +12,11 @@ import torch
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     DeepGemmMegaMoEExperts,
 )
-from vllm.models.minimax_m3.nvidia.model import (
+from vllm.models.minimax_m3.nvidia.mega_moe import (
     MEGA_MOE_FC2_INPUT_SCALE,
-    _redirect_fused_shared_experts,
-    _use_mega_moe,
+    MiniMaxM3MegaMoEExperts,
+    redirect_fused_shared_experts,
+    use_mega_moe,
 )
 from vllm.platforms import current_platform
 
@@ -45,15 +46,15 @@ def test_mega_moe_is_gated_on_nvfp4_checkpoints(moe_backend, moe_quant_algo, exp
     vllm_config = _vllm_config(moe_backend, moe_quant_algo)
     if expected is NotImplementedError:
         with pytest.raises(NotImplementedError, match="NVFP4 routed experts"):
-            _use_mega_moe(vllm_config)
+            use_mega_moe(vllm_config)
     else:
-        assert _use_mega_moe(vllm_config) is expected
+        assert use_mega_moe(vllm_config) is expected
 
 
 def _load_checkpoint(moe, tensors: dict[str, torch.Tensor]) -> None:
     """Load one MegaMoE block's tensors as `MiniMaxM3SparseForCausalLM` does."""
     model = SimpleNamespace(layers=[SimpleNamespace(block_sparse_moe=moe)])
-    weights = _redirect_fused_shared_experts(tensors.items(), model)
+    weights = redirect_fused_shared_experts(tensors.items(), model)
     prefix = "layers.0.block_sparse_moe.experts."
     weights = ((name.removeprefix(prefix), tensor) for name, tensor in weights)
     loaded = set(moe.experts.load_weights(weights))
@@ -127,7 +128,7 @@ def _mega_moe_block(num_experts=8, top_k=2, hidden_size=512, intermediate_size=2
             prefix="layers.0.block_sparse_moe",
             use_mega_moe=True,
         )
-    assert isinstance(moe.experts, DeepGemmMegaMoEExperts)
+    assert isinstance(moe.experts, MiniMaxM3MegaMoEExperts)
     return moe, config
 
 

@@ -25,7 +25,6 @@ from vllm import _custom_ops as ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
 from vllm.distributed import (
-    get_ep_group,
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
@@ -44,11 +43,6 @@ from vllm.model_executor.layers.fused_moe import (
     GateLinear,
     fused_moe_make_expert_params_mapping,
 )
-from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
-    MEGA_MOE_NVFP4,
-    DeepGemmMegaMoEExperts,
-    MegaMoEActivation,
-)
 from vllm.model_executor.layers.fused_moe.experts.trtllm_nvfp4_moe import (
     TrtLlmNvFp4ExpertsModular,
     TrtLlmNvFp4ExpertsMonolithic,
@@ -56,9 +50,6 @@ from vllm.model_executor.layers.fused_moe.experts.trtllm_nvfp4_moe import (
 from vllm.model_executor.layers.fused_moe.moe_output import (
     MoEOutput,
     UnfinalizedMoEOutput,
-)
-from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
-    fused_topk_bias,
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import _unpack
 from vllm.model_executor.layers.fusion.quant_activation import (
@@ -97,7 +88,6 @@ from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
     PPMissingLayer,
     WeightsMapper,
-    extract_layer_index,
     init_vllm_registered_model,
     make_empty_intermediate_tensors_factory,
     make_layers,
@@ -139,6 +129,12 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
 )
 
+from .mega_moe import (
+    MiniMaxM3MegaMoEExperts,
+    mega_moe_expert_params_mapping,
+    redirect_fused_shared_experts,
+    use_mega_moe,
+)
 from .specialized_decode import specialized_decode_config
 
 if TYPE_CHECKING:
@@ -253,29 +249,6 @@ def _is_moe_layer(config: PreTrainedConfig, layer_id: int) -> bool:
     return config.mlp_layer_types[layer_id] == "sparse"
 
 
-def _use_mega_moe(vllm_config: VllmConfig) -> bool:
-    """Whether MoE layers run the DeepGEMM NVFP4 MegaMoE kernel.
-
-    Opt in with `--kernel-config '{"moe_backend": "deep_gemm_mega_moe"}'`. Only
-    checkpoints with NVFP4 routed experts (MiniMax-M3.1) are supported.
-    """
-    if vllm_config.kernel_config.moe_backend != "deep_gemm_mega_moe":
-        return False
-    moe_quant_algo = getattr(vllm_config.quant_config, "moe_quant_algo", None)
-    if moe_quant_algo != "NVFP4":
-        raise NotImplementedError(
-            "MiniMax M3 MegaMoE requires a checkpoint with NVFP4 routed experts "
-            f"(moe_quant_algo: NVFP4), got moe_quant_algo={moe_quant_algo!r}. "
-            "Pick a different moe backend for this checkpoint."
-        )
-    if not vllm_config.parallel_config.enable_expert_parallel:
-        raise NotImplementedError(
-            "MiniMax M3 MegaMoE requires expert parallel. Enable it with "
-            "--enable-expert-parallel."
-        )
-    return True
-
-
 def _use_sequence_parallel(vllm_config: VllmConfig) -> bool:
     """Whether the residual stream stays sharded by token across TP ranks.
 
@@ -339,41 +312,6 @@ def _row_parallel_reduce_scatter(
         return gemm_rs.apply(x, linear)
     x, _ = linear(x)
     return sp_reduce_scatter(x)
-
-
-# MiniMax-M3.1 QAT quantizes the FC2 input with a fixed global scale of 16;
-# checkpoints carry a placeholder ``w2.input_global_scale`` of 1.0.
-MEGA_MOE_FC2_INPUT_SCALE = 1.0 / 16.0
-
-
-def _mega_moe_expert_params_mapping(
-    num_experts: int,
-) -> list[tuple[str, str, int, str]]:
-    """Map `experts.{e}.w{1,2,3}.*` to the MegaMoE `w13_*`/`w2_*` params."""
-    return [
-        (
-            "experts.w2_" if shard_id == "w2" else "experts.w13_",
-            f"experts.{expert_id}.{shard_id}.",
-            expert_id,
-            shard_id,
-        )
-        for expert_id in range(num_experts)
-        for shard_id in ("w1", "w2", "w3")
-    ]
-
-
-def _redirect_fused_shared_experts(
-    weights: Iterable[tuple[str, torch.Tensor]], model: nn.Module
-) -> Iterable[tuple[str, torch.Tensor]]:
-    """Send shared experts that MegaMoE fuses to `DeepGemmMegaMoEExperts`."""
-    for name, weight in weights:
-        if ".shared_experts." in name:
-            layer = model.layers[extract_layer_index(name)]
-            moe = getattr(layer, "block_sparse_moe", None)
-            if moe is not None and moe.experts.has_fused_shared_experts:
-                name = name.replace(".shared_experts.", ".experts.shared_experts.")
-                name = name.replace(".gate_proj.", ".w1.").replace(".up_proj.", ".w3.")
-        yield name, weight
 
 
 def _consumes_mxfp8_128x4(linear: nn.Module) -> bool:
@@ -708,30 +646,10 @@ class MiniMaxM3MoE(nn.Module):
         # Only describes the weights: a fused layer allocates its own.
         with torch.device("meta"):
             shared_experts = replicated_shared_experts()
-        ep_group = get_ep_group()
-        num_experts = config.num_local_experts
-        if num_experts % ep_group.world_size != 0:
-            raise ValueError(
-                f"MiniMax M3 MegaMoE needs num_experts={num_experts} divisible "
-                f"by the EP size {ep_group.world_size}."
-            )
-        num_local_experts = num_experts // ep_group.world_size
-        self.experts = DeepGemmMegaMoEExperts(
+        self.experts = MiniMaxM3MegaMoEExperts(
             get_current_vllm_config(),
-            num_experts=num_experts,
-            num_local_experts=num_local_experts,
-            experts_start_idx=ep_group.rank_in_group * num_local_experts,
+            config,
             top_k=self.top_k,
-            hidden_size=config.hidden_size,
-            intermediate_size=config.intermediate_size,
-            activation=MegaMoEActivation(
-                "swiglu",
-                clamp=config.swiglu_limit,
-                alpha=config.swiglu_alpha,
-                beta=1.0,
-            ),
-            weight_format=MEGA_MOE_NVFP4,
-            l2_input_scale=MEGA_MOE_FC2_INPUT_SCALE,
             shared_experts=shared_experts,
             prefix=f"{prefix}.experts",
         )
@@ -829,18 +747,12 @@ class MiniMaxM3MoE(nn.Module):
         return output[:num_tokens]
 
     def _forward_mega_moe_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        router_logits, _ = self.gate(hidden_states)
-        topk_weights, topk_ids = fused_topk_bias(
-            hidden_states=hidden_states,
-            gating_output=router_logits,
-            scoring_func="sigmoid",
-            e_score_correction_bias=self.e_score_correction_bias.data,
-            topk=self.top_k,
-            renormalize=True,
-            routed_scaling_factor=self.routed_scaling_factor,
-        )
-        return self.experts(
-            hidden_states, topk_weights, topk_ids, shared_experts=self.shared_experts
+        return self.experts.route_and_forward(
+            hidden_states,
+            self.gate,
+            self.e_score_correction_bias.data,
+            self.routed_scaling_factor,
+            shared_experts=self.shared_experts,
         )
 
 
@@ -1517,8 +1429,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         )
         self.is_moe_layer = force_moe or _is_moe_layer(config, layer_id)
         if self.is_moe_layer:
-            use_mega_moe = _use_mega_moe(vllm_config)
-            if use_mega_moe and is_mtp_block:
+            mega_moe = use_mega_moe(vllm_config)
+            if mega_moe and is_mtp_block:
                 raise NotImplementedError(
                     "MiniMax M3 MegaMoE does not support MTP draft layers."
                 )
@@ -1528,7 +1440,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 quant_config=quant_config,
                 reduce_results=reduce_results,
                 prefix=f"{prefix}.block_sparse_moe",
-                use_mega_moe=use_mega_moe,
+                use_mega_moe=mega_moe,
                 use_sequence_parallel=self.use_sequence_parallel,
             )
         else:
@@ -1658,7 +1570,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         config = vllm_config.model_config.hf_text_config
         quant_config = vllm_config.quant_config
         self.config = config
-        self.use_mega_moe = _use_mega_moe(vllm_config)
+        self.use_mega_moe = use_mega_moe(vllm_config)
         self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
         run_gemm_rs = _maybe_init_gemm_rs(vllm_config, self.use_sequence_parallel)
 
@@ -1884,7 +1796,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
 
     def get_expert_mapping(self) -> list[tuple[str, str, int, str]]:
         if self.use_mega_moe:
-            return _mega_moe_expert_params_mapping(self.config.num_local_experts)
+            return mega_moe_expert_params_mapping(self.config.num_local_experts)
         # Checkpoint experts use w1=gate, w2=down, w3=up.
         return fused_moe_make_expert_params_mapping(
             self,
@@ -1947,7 +1859,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         else:
             self.lm_head = PPMissingLayer()
         if self.model.use_mega_moe:
-            redirect = partial(_redirect_fused_shared_experts, model=self.model)
+            redirect = partial(redirect_fused_shared_experts, model=self.model)
             transforms = WeightsMapper(weights_transforms=[redirect])
             self.hf_to_vllm_mapper = self.hf_to_vllm_mapper | transforms
         self.logits_processor = LogitsProcessor(config.vocab_size)
