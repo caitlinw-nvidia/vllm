@@ -34,7 +34,7 @@ DEVICE = "cuda"
 def layer(request):
     """One stock `MiniMaxM3MoE` with processed random weights, its config
     and its low-batch FFN: one TP4 rank's 768 intermediate columns, or one TP8
-    rank's 384."""
+    rank's 384 (VLLM_MINIMAX_M3_LOW_BATCH_FFN_TP8=1)."""
     intermediate = request.param
     from vllm.config import (
         KernelConfig,
@@ -87,6 +87,10 @@ def layer(request):
     fd, path = tempfile.mkstemp()
     os.close(fd)
     default_dtype = torch.get_default_dtype()
+    switch = "VLLM_MINIMAX_M3_LOW_BATCH_FFN_TP8"
+    saved_switch = os.environ.get(switch)
+    if intermediate == 384:
+        os.environ[switch] = "1"
     try:
         with set_current_vllm_config(config):
             init_distributed_environment(
@@ -110,6 +114,10 @@ def layer(request):
                     method.process_weights_after_loading(module)
             yield moe, config, build_low_batch_ffn(moe)
     finally:
+        if saved_switch is None:
+            os.environ.pop(switch, None)
+        else:
+            os.environ[switch] = saved_switch
         torch.set_default_dtype(default_dtype)
         cleanup_dist_env_and_memory()
         with suppress(FileNotFoundError):
@@ -268,6 +276,27 @@ def test_low_batch_ffn_builds(layer):
     assert ffn is not None
     impl = moe.experts.routed_experts.quant_method.moe_kernel.fused_experts
     assert ffn.intermediate == impl.intermediate_size_per_partition
+
+
+def test_low_batch_ffn_tp8_needs_its_switch(layer):
+    """384 intermediate columns per rank (TP8) are refused without
+    VLLM_MINIMAX_M3_LOW_BATCH_FFN_TP8=1, 768 (TP4) are taken either way."""
+    from vllm.models.minimax_m3.nvidia.low_batch_decode.moe import (
+        unsupported_reason,
+    )
+
+    moe, _, ffn = layer
+    switch = "VLLM_MINIMAX_M3_LOW_BATCH_FFN_TP8"
+    saved = os.environ.pop(switch, None)
+    try:
+        reason = unsupported_reason(moe)
+        if ffn.intermediate == 384:
+            assert reason is not None and switch in reason
+        else:
+            assert reason is None
+    finally:
+        if saved is not None:
+            os.environ[switch] = saved
 
 
 @pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])

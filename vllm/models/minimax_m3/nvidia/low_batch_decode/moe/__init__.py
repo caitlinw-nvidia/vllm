@@ -23,7 +23,7 @@ takes, the stock chain runs about eleven small kernels. Here::
   8-row tiles.
 
 The kernels are built for the layer's intermediate columns per rank: 768
-(TP4) or 384 (TP8).
+(TP4), or 384 (TP8) with `VLLM_MINIMAX_M3_LOW_BATCH_FFN_TP8=1`.
 
 The kernels read the weights vLLM prepares for the TRT-LLM-gen NVFP4 experts
 and the FlashInfer MXFP8 linears in place, are compiled once per device when a
@@ -58,6 +58,7 @@ from vllm.models.deepseek_v41.nvidia.specialized_decode.moe.routed_expert_gemm i
 )
 from vllm.utils.torch_utils import aux_stream
 
+from .. import LOW_BATCH_FFN_TP8, ffn_widths
 from .front_cute import (
     EXPERTS,
     HIDDEN,
@@ -557,8 +558,9 @@ def unsupported_reason(moe: torch.nn.Module) -> str | None:
         return "activations are not per-token NVFP4"
     config = impl.moe_config
     columns = impl.intermediate_size_per_partition
-    if columns not in FC2_CTA_K:
-        return f"{columns} intermediate columns per rank"
+    if columns not in ffn_widths():
+        hint = f"; {LOW_BATCH_FFN_TP8}=1 takes it" if columns in FC2_CTA_K else ""
+        return f"{columns} intermediate columns per rank{hint}"
     if (
         impl.local_num_experts != EXPERTS
         or config.num_experts != EXPERTS

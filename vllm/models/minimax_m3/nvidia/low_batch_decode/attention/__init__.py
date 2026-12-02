@@ -4,9 +4,10 @@
 
 After the stock qkv projection and KV insert, for 1-32 query rows (up to 32
 requests of up to 8 queries) of one TP rank (16 query heads on one KV head,
-or a TP8 rank's 8; one index head, NVFP4 KV and index caches, E4M3 queries),
-three PDL-chained launches a layer replace the stock indexer, top-k, sparse
-FMHA, o_proj input quantization and GEMM:
+or 8 at TP8 with `VLLM_MINIMAX_M3_LOW_BATCH_ATTN_PAD_HEADS=1`; one index
+head, NVFP4 KV and index caches, E4M3 queries), three PDL-chained launches a
+layer replace the stock indexer, top-k, sparse FMHA, o_proj input
+quantization and GEMM:
 
 1. `indexer_cute.IndexScores`: every history page's index score, from the
    step's list of pages (`indexer_cute.IndexWork`, once a step in
@@ -33,6 +34,7 @@ from vllm.logger import init_logger
 from vllm.models.common.ops.moe_tail_fusion.primitives import current_cu_stream
 from vllm.platforms import current_platform
 
+from .. import LOW_BATCH_ATTN_PAD_HEADS, attention_pads_heads
 from .o_proj import compile_all, mxfp8_weights, o_proj_gemm
 
 logger = init_logger(__name__)
@@ -286,14 +288,17 @@ class LowBatchAttention:
 
 def query_heads() -> tuple[int, ...]:
     """The query heads per rank the low-batch attention takes."""
-    return (HEADS, TP8_HEADS)
+    return (HEADS, TP8_HEADS) if attention_pads_heads() else (HEADS,)
 
 
 def unsupported_reason(layer) -> str | None:
     """Why `layer` (a `MiniMaxM3SparseAttention`) cannot take the
     low-batch attention, or None."""
     if layer.num_heads not in query_heads():
-        return f"{layer.num_heads} query heads per rank"
+        unset = f" ({LOW_BATCH_ATTN_PAD_HEADS} unset)"
+        return f"{layer.num_heads} query heads per rank" + (
+            unset if layer.num_heads == TP8_HEADS else ""
+        )
     if (
         layer.num_kv_heads != 1
         or layer.num_idx_heads != 1

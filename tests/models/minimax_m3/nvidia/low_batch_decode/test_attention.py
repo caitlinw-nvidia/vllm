@@ -4,7 +4,7 @@
 against the stock decode path it replaces (the MSA decode indexer with its
 top-k, the MSA sparse decode and the MXFP8 o_proj), on random NVFP4 KV and
 index caches of one TP rank (16 query heads, one KV head, one index head; or
-a TP8 rank's 8 query heads).
+a TP8 rank's 8 query heads with VLLM_MINIMAX_M3_LOW_BATCH_ATTN_PAD_HEADS=1).
 
 `build_low_batch_attention` reads a fixed set of the layer's attributes
 (its o_proj and the attention constants); a full `MiniMaxM3SparseAttention`
@@ -42,6 +42,7 @@ pytestmark = [
 
 HEADS, HEAD_DIM, HIDDEN, PAGE, TOPK, MAX_PAGES = 16, 128, 6144, 128, 16, 8192
 DEVICE = "cuda"
+PAD_HEADS = "VLLM_MINIMAX_M3_LOW_BATCH_ATTN_PAD_HEADS"
 
 
 def _o_proj(quant, heads, raw=None, seed=0):
@@ -121,7 +122,7 @@ def _quant():
 def layer(request):
     """The layer's attributes around an MXFP8 o_proj with random weights, its
     config and its low-batch attention: a TP4 rank's 16 query heads, or a TP8
-    rank's 8."""
+    rank's 8 (VLLM_MINIMAX_M3_LOW_BATCH_ATTN_PAD_HEADS=1)."""
     heads = request.param
     from vllm.config import (
         KernelConfig,
@@ -143,6 +144,9 @@ def layer(request):
     fd, path = tempfile.mkstemp()
     os.close(fd)
     default_dtype = torch.get_default_dtype()
+    saved_switch = os.environ.get(PAD_HEADS)
+    if heads == 8:
+        os.environ[PAD_HEADS] = "1"
     try:
         with set_current_vllm_config(config):
             init_distributed_environment(
@@ -159,6 +163,10 @@ def layer(request):
             attrs.raw_o_proj = raw
             yield attrs, config, build_low_batch_attention(attrs)
     finally:
+        if saved_switch is None:
+            os.environ.pop(PAD_HEADS, None)
+        else:
+            os.environ[PAD_HEADS] = saved_switch
         torch.set_default_dtype(default_dtype)
         cleanup_dist_env_and_memory()
         with suppress(FileNotFoundError):
@@ -468,6 +476,26 @@ def test_low_batch_attention_graph_replay(layer, num_reqs, query_len):
             expected = _stock(attrs, dict(static, live=step["live"]))
             torch.accelerator.synchronize()
             _check(out, expected, step["live"])
+
+
+def test_low_batch_attention_tp8_needs_its_switch(layer):
+    """8 query heads per rank (TP8) are refused, and said so, without
+    VLLM_MINIMAX_M3_LOW_BATCH_ATTN_PAD_HEADS=1; 16 are taken either way."""
+    from vllm.models.minimax_m3.nvidia.low_batch_decode.attention import (
+        unsupported_reason,
+    )
+
+    attrs, _, _ = layer
+    saved = os.environ.pop(PAD_HEADS, None)
+    try:
+        reason = unsupported_reason(attrs)
+        if attrs.num_heads == 8:
+            assert reason is not None and PAD_HEADS in reason
+        else:
+            assert reason is None
+    finally:
+        if saved is not None:
+            os.environ[PAD_HEADS] = saved
 
 
 @pytest.mark.parametrize("context", ["short", "medium", "long"])

@@ -240,6 +240,8 @@ if TYPE_CHECKING:
     VLLM_MINIMAX_M3_QKV_FUSED_EPILOGUE_SMALL_M: bool = False
     VLLM_MINIMAX_M3_INPUT_NORM_MXFP8: bool = False
     VLLM_MINIMAX_M3_LOW_BATCH_FUSED_FRONT: bool = False
+    VLLM_MINIMAX_M3_LOW_BATCH_FFN_TP8: bool = False
+    VLLM_MINIMAX_M3_LOW_BATCH_ATTN_PAD_HEADS: bool = False
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
@@ -1894,6 +1896,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # low_batch_decode/runtime/front.py.
     "VLLM_MINIMAX_M3_LOW_BATCH_FUSED_FRONT": lambda: (
         os.getenv("VLLM_MINIMAX_M3_LOW_BATCH_FUSED_FRONT", "0") == "1"
+    ),
+    # MiniMax-M3 low-batch decode (decode_backend=low_batch): also build the
+    # low-batch FFN for TP8's 384 intermediate columns per rank. Read by
+    # low_batch_decode/__init__.py.
+    "VLLM_MINIMAX_M3_LOW_BATCH_FFN_TP8": lambda: (
+        os.getenv("VLLM_MINIMAX_M3_LOW_BATCH_FFN_TP8", "0") == "1"
+    ),
+    # MiniMax-M3 low-batch decode (decode_backend=low_batch): the low-batch
+    # attention takes 8 query heads per rank (TP8). Read by
+    # low_batch_decode/__init__.py.
+    "VLLM_MINIMAX_M3_LOW_BATCH_ATTN_PAD_HEADS": lambda: (
+        os.getenv("VLLM_MINIMAX_M3_LOW_BATCH_ATTN_PAD_HEADS", "0") == "1"
     ),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
     # reduce-scatter using the SM100 BF16/MXFP8 GEMM-RS kernel (Kimi-K3
