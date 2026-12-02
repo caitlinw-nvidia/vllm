@@ -647,6 +647,7 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    pool_id: int = 0  # the device block pool whose block IDs index this tensor
 
 
 class KVCacheGroupRole(StrEnum):
@@ -703,6 +704,10 @@ class KVCacheGroup:
     # The whole group's distinct specs, set on a group projected onto a
     # pipeline stage.
     unprojected_specs: tuple[KVCacheSpec, ...] = field(default=(), compare=False)
+    # Device block pool of this group: 0 is the shared pool, whose blocks are
+    # as large as its widest group's; others are private pools of their own
+    # groups' blocks, sized by `KVCacheConfig.pool_num_blocks`.
+    pool_id: int = 0
 
     @classmethod
     def from_layers(
@@ -810,12 +815,15 @@ class PrefixLookupGroup(NamedTuple):
 def prefix_lookup_groups(
     groups: Sequence[KVCacheGroup],
 ) -> list[PrefixLookupGroup]:
-    """Partition the prefix-cacheable groups into joint cache-hit lookups."""
+    """Partition the prefix-cacheable groups into joint cache-hit lookups.
+
+    A lookup searches the cached blocks of one device block pool, so groups in
+    different pools (`KVCacheGroup.pool_id`) never share one."""
     lookups: dict[tuple, PrefixLookupGroup] = {}
     for i, g in enumerate(groups):
         if not g.prefix_cacheable:
             continue
-        key = (g.manager_config, g.block_size, g.dcp_sharded)
+        key = (g.manager_config, g.block_size, g.dcp_sharded, g.pool_id)
         lookup = lookups.setdefault(
             key, PrefixLookupGroup(g.manager_config, g.block_size, [])
         )
@@ -871,6 +879,13 @@ class KVCacheConfig:
     pipeline_stages: tuple[KVCacheStage, ...] = ()
     """The KV cache of every pipeline stage, by PP rank, resolved by the engine
     core so that both halves of a KV connector see every stage."""
+
+    pool_num_blocks: dict[int, int] = field(default_factory=dict)
+    """Block counts of the device pools other than pool 0 (`num_blocks`)."""
+
+    pool_offsets: dict[int, int] = field(default_factory=dict)
+    """Byte offset of each private device pool in the backing allocation, on a
+    worker holding its layers. Pool 0 starts at byte 0."""
 
     needs_kv_cache_zeroing: bool = field(init=False)
     """Whether newly allocated attention blocks must be zeroed before use.
@@ -947,9 +962,21 @@ class KVCacheConfig:
     def num_blocks_of(self, tensor: KVCacheTensor) -> int:
         """Number of blocks addressable by the pool backing `tensor`."""
         if not tensor.host_resident:
-            return self.num_blocks
+            return self.num_blocks_of_pool(tensor.pool_id)
         assert self.hisparse_host_num_blocks is not None
         return self.hisparse_host_num_blocks
+
+    def num_blocks_of_pool(self, pool_id: int) -> int:
+        """Number of blocks of device pool `pool_id`."""
+        return self.pool_num_blocks[pool_id] if pool_id else self.num_blocks
+
+    def num_blocks_of_group(self, group_id: int) -> int:
+        """Number of blocks of the pool backing cache group `group_id`."""
+        group = self.kv_cache_groups[group_id]
+        if group.host_resident:
+            assert self.hisparse_host_num_blocks is not None
+            return self.hisparse_host_num_blocks
+        return self.num_blocks_of_pool(group.pool_id)
 
     @property
     def has_mamba_layers(self) -> bool:

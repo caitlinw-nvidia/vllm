@@ -223,6 +223,18 @@ class KVConnectorBase_V1(ABC):
         return False
 
     @classmethod
+    def supports_private_kv_cache_pools(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        """Whether the connector's workers address each KV cache group's blocks
+        in that group's own device block pool (`KVCacheGroup.pool_id`), as
+        private pools (e.g. `VLLM_DRAFT_KV_POOL`) need: there a group's block
+        IDs index its pool's tensors, which `KVCacheConfig.num_blocks_of_pool`
+        sizes and `KVCacheConfig.pool_offsets` places in the backing
+        allocation. Defaults to False, which refuses private pools."""
+        return False
+
+    @classmethod
     def supports_lookahead_block_hashes(
         cls, kv_transfer_config: "KVTransferConfig"
     ) -> bool:

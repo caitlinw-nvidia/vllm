@@ -279,6 +279,9 @@ if TYPE_CHECKING:
     ) = None
     VLLM_SSM_CONV_STATE_LAYOUT: Literal["SD", "DS"] | None = None
     VLLM_OUTPUT_WAITS_FOR_DRAFTER: bool = True
+    VLLM_DRAFT_KV_POOL: bool = False
+    VLLM_DRAFT_KV_POOL_NUM_BLOCKS: int | None = None
+    VLLM_DRAFT_KV_POOL_CACHE_FRACTION: float = 0.5
     VLLM_COMPUTE_NANS_IN_LOGITS: bool = False
     VLLM_RAISE_ON_LOGIT_NANS: bool = False
     VLLM_CONFIDENTIAL_COMPUTE: str | None = None
@@ -2070,6 +2073,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_OUTPUT_WAITS_FOR_DRAFTER": lambda: (
         os.getenv("VLLM_OUTPUT_WAITS_FOR_DRAFTER", "1") != "0"
     ),
+    # Give a DFlash/DSpark drafter's sliding-window KV its own block pool, laid
+    # out after the shared pool in the same allocation, so a drafter block is
+    # as large as the drafter's layers instead of the shared pool's widest
+    # group. Needs the hybrid KV cache manager.
+    "VLLM_DRAFT_KV_POOL": lambda: (
+        os.getenv("VLLM_DRAFT_KV_POOL", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    # The drafter pool's block count, null block included. Default: its
+    # requests (max_num_seqs plus max_num_inflight_kv_loads) at their admission
+    # cap, plus VLLM_DRAFT_KV_POOL_CACHE_FRACTION of that for cached blocks.
+    "VLLM_DRAFT_KV_POOL_NUM_BLOCKS": lambda: maybe_convert_int(
+        os.getenv("VLLM_DRAFT_KV_POOL_NUM_BLOCKS", "").strip() or None
+    ),
+    "VLLM_DRAFT_KV_POOL_CACHE_FRACTION": lambda: float(
+        os.getenv("VLLM_DRAFT_KV_POOL_CACHE_FRACTION", "").strip() or "0.5"
+    ),
     # Enable checking whether the generated logits contain NaNs,
     # indicating corrupted output. Useful for debugging low level bugs
     # or bad hardware but it may add compute overhead.
@@ -2714,6 +2734,10 @@ def compile_factors() -> dict[str, object]:
         "VLLM_OUTPUT_WAITS_FOR_DRAFTER",
         # Changes which drafter KV store hits and loads use, not generated code.
         "VLLM_DFLASH_DRAFT_KV_TAIL",
+        # Changes which block pool drafter KV comes from, not generated code.
+        "VLLM_DRAFT_KV_POOL",
+        "VLLM_DRAFT_KV_POOL_NUM_BLOCKS",
+        "VLLM_DRAFT_KV_POOL_CACHE_FRACTION",
         "LOCAL_RANK",
         "CUDA_VISIBLE_DEVICES",
         "NO_COLOR",

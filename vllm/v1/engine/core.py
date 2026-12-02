@@ -58,6 +58,7 @@ from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core import kv_cache_utils
 from vllm.v1.core.kv_cache_planning import (
+    draft_kv_pool_requested,
     finalize_extensible_kv_cache,
     get_global_kv_cache_groups,
     get_kv_cache_configs,
@@ -313,6 +314,11 @@ class EngineCore:
             # Disable it, everywhere, where it cannot be used.
             executor = self.model_executor
             reason = executor.extensible_kv_cache_unsupported_reason(layer_configs)
+            if reason is None and draft_kv_pool_requested():
+                reason = (
+                    "VLLM_DRAFT_KV_POOL lays the drafter's pool out after the "
+                    "shared pool, at an offset fixed when the KV cache is planned"
+                )
             if reason is not None:
                 executor.disable_extensible_kv_cache(reason)
         layout = resolve_kv_cache_layout(
