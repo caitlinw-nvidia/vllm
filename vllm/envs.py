@@ -277,6 +277,7 @@ if TYPE_CHECKING:
         | None
     ) = None
     VLLM_SSM_CONV_STATE_LAYOUT: Literal["SD", "DS"] | None = None
+    VLLM_OUTPUT_WAITS_FOR_DRAFTER: bool = True
     VLLM_COMPUTE_NANS_IN_LOGITS: bool = False
     VLLM_RAISE_ON_LOGIT_NANS: bool = False
     VLLM_CONFIDENTIAL_COMPUTE: str | None = None
@@ -2054,6 +2055,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SSM_CONV_STATE_LAYOUT": env_with_choices(
         "VLLM_SSM_CONV_STATE_LAYOUT", None, ["SD", "DS"]
     ),
+    # Model Runner V2: with a speculator and a KV connector that produces or
+    # consumes KV, a step's output becomes ready only after the drafter's KV
+    # writes of that step, so blocks the scheduler frees on that output are not
+    # refilled or sent before those writes land. Set to 0 to opt out.
+    "VLLM_OUTPUT_WAITS_FOR_DRAFTER": lambda: (
+        os.getenv("VLLM_OUTPUT_WAITS_FOR_DRAFTER", "1") != "0"
+    ),
     # Enable checking whether the generated logits contain NaNs,
     # indicating corrupted output. Useful for debugging low level bugs
     # or bad hardware but it may add compute overhead.
@@ -2694,6 +2702,8 @@ def compile_factors() -> dict[str, object]:
         # Changes how the Mooncake store looks up prefixes, not generated code.
         "VLLM_MOONCAKE_STORE_FAST_LOOKUP",
         "VLLM_MOONCAKE_STORE_FAST_LOOKUP_LOG_S",
+        # Changes when a step's output becomes ready, not generated code.
+        "VLLM_OUTPUT_WAITS_FOR_DRAFTER",
         "LOCAL_RANK",
         "CUDA_VISIBLE_DEVICES",
         "NO_COLOR",

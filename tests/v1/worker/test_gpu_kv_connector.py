@@ -448,3 +448,136 @@ def test_consecutive_sync_load_failures_stay_with_their_steps(
     assert [o.invalid_block_ids for o in outputs] == [{1}, {2}, {3}, set()]
     assert outputs[2].finished_recving == {"async"}
     assert not (outputs[0].finished_recving or outputs[1].finished_recving)
+
+
+@pytest.mark.parametrize(
+    ("kv_role", "has_speculator", "active", "expected"),
+    [
+        ("kv_consumer", True, True, True),
+        ("kv_producer", True, True, True),
+        ("kv_both", True, True, True),
+        # No speculator: no drafter writes to wait for.
+        ("kv_consumer", False, True, False),
+        # The no-op connector moves no KV.
+        ("kv_consumer", True, False, False),
+    ],
+)
+def test_output_waits_for_drafter(
+    monkeypatch: pytest.MonkeyPatch,
+    kv_role: str,
+    has_speculator: bool,
+    active: bool,
+    expected: bool,
+):
+    monkeypatch.delenv("VLLM_OUTPUT_WAITS_FOR_DRAFTER", raising=False)
+    vllm_config = SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector", kv_role=kv_role, kv_buffer_device="cpu"
+        )
+    )
+    connector = Mock() if active else kv_connector_module.NO_OP_KV_CONNECTOR
+    assert (
+        kv_connector_module.output_waits_for_drafter(
+            has_speculator, connector, vllm_config
+        )
+        is expected
+    )
+
+
+def test_output_waits_for_drafter_opt_out(monkeypatch: pytest.MonkeyPatch):
+    vllm_config = SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector", kv_role="kv_both", kv_buffer_device="cpu"
+        )
+    )
+    monkeypatch.setenv("VLLM_OUTPUT_WAITS_FOR_DRAFTER", "0")
+    assert not kv_connector_module.output_waits_for_drafter(True, Mock(), vllm_config)
+    # Without a KV transfer config nothing waits.
+    monkeypatch.setenv("VLLM_OUTPUT_WAITS_FOR_DRAFTER", "1")
+    assert not kv_connector_module.output_waits_for_drafter(
+        True, Mock(), SimpleNamespace(kv_transfer_config=None)
+    )
+
+
+def _fence_runner(kv_role: str = "kv_consumer"):
+    """A Model Runner V2 runner with only what the drafter fence reads: a
+    speculator, a KV transfer config and the no-op connector that
+    `initialize_kv_cache` holds under the extensible KV cache."""
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.speculator = object()
+    runner.vllm_config = SimpleNamespace(
+        kv_transfer_config=KVTransferConfig(
+            kv_connector="NixlConnector", kv_role=kv_role, kv_buffer_device="cpu"
+        )
+    )
+    runner.kv_connector = kv_connector_module.NO_OP_KV_CONNECTOR
+    runner._output_fence_connector = None
+    runner._output_waits_for_drafter = False
+    return runner
+
+
+def test_runner_output_fence_rearms_for_a_new_connector(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delenv("VLLM_OUTPUT_WAITS_FOR_DRAFTER", raising=False)
+    runner = _fence_runner()
+    assert runner.arm_output_fence() is False
+    assert runner.output_waits_for_drafter is False
+    # The real connector replaces the no-op one: the property re-arms even
+    # without an explicit arm_output_fence() call.
+    runner.kv_connector = Mock()
+    assert runner.output_waits_for_drafter is True
+    assert runner._output_fence_connector is runner.kv_connector
+    # And disarms when the connector goes back to the no-op one.
+    runner.kv_connector = kv_connector_module.NO_OP_KV_CONNECTOR
+    assert runner.output_waits_for_drafter is False
+
+
+def test_runner_output_fence_opt_out(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("VLLM_OUTPUT_WAITS_FOR_DRAFTER", "0")
+    runner = _fence_runner(kv_role="kv_both")
+    runner.kv_connector = Mock()
+    assert runner.arm_output_fence() is False
+    assert runner.output_waits_for_drafter is False
+
+
+def test_extend_kv_cache_arms_output_fence_for_the_real_connector(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """extend_kv_cache creates the real connector after initialize_kv_cache
+    armed the fence for the no-op one, and re-arms it."""
+    import vllm.v1.worker.extensible_kv_cache as extensible_module
+
+    monkeypatch.delenv("VLLM_OUTPUT_WAITS_FOR_DRAFTER", raising=False)
+    runner = _fence_runner(kv_role="kv_producer")
+    assert runner.arm_output_fence() is False
+
+    kv_cache = Mock(num_committed_blocks=8, physical_bytes=0)
+    kv_cache.committed_views.return_value = None
+    runner.extensible_kv_cache = kv_cache
+    runner.cache_config = Mock()
+    runner.kv_cache_config = SimpleNamespace(num_blocks=4)
+    runner.compilation_config = SimpleNamespace(static_forward_context={})
+    runner.kernel_block_sizes = []
+    runner.kv_caches_by_layer = {}
+    real_connector = Mock()
+    monkeypatch.setattr(
+        extensible_module, "ensure_kv_transfer_initialized", lambda *a: None
+    )
+    monkeypatch.setattr(extensible_module, "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(
+        extensible_module, "registers_kv_cache_memory", lambda _config: False
+    )
+    monkeypatch.setattr(
+        extensible_module, "get_kv_connector", lambda *_args: real_connector
+    )
+
+    extensible_module.extend_kv_cache(
+        runner, SimpleNamespace(num_blocks=4, kv_cache_tensors=[]), 8
+    )
+
+    assert runner.kv_connector is real_connector
+    assert runner._output_fence_connector is real_connector
+    assert runner._output_waits_for_drafter is True
