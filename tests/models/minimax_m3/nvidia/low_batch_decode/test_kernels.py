@@ -26,14 +26,16 @@ pytestmark = pytest.mark.skipif(
     reason="the low-batch FFN kernels run on SM100 and SM103 GPUs",
 )
 
-HIDDEN, EXPERTS, INTERMEDIATE, TOP_K = 6144, 128, 768, 4
+HIDDEN, EXPERTS, TOP_K = 6144, 128, 4
 DEVICE = "cuda"
 
 
-@pytest.fixture(scope="module")
-def layer():
+@pytest.fixture(scope="module", params=[768, 384], ids=["tp4", "tp8"])
+def layer(request):
     """One stock `MiniMaxM3MoE` with processed random weights, its config
-    and its low-batch FFN."""
+    and its low-batch FFN: one TP4 rank's 768 intermediate columns, or one TP8
+    rank's 384."""
+    intermediate = request.param
     from vllm.config import (
         KernelConfig,
         ParallelConfig,
@@ -70,7 +72,7 @@ def layer():
         hidden_size=HIDDEN,
         num_local_experts=EXPERTS,
         num_experts_per_tok=TOP_K,
-        intermediate_size=INTERMEDIATE,
+        intermediate_size=intermediate,
         scoring_func="sigmoid",
         hidden_act="swigluoai",
         swiglu_limit=7.0,
@@ -203,7 +205,7 @@ def _stock_routed(moe, x):
         top_k=TOP_K,
         n_group=0,
         topk_group=0,
-        intermediate_size=INTERMEDIATE,
+        intermediate_size=impl.intermediate_size_per_partition,
         local_expert_offset=0,
         local_num_experts=EXPERTS,
         routed_scaling_factor=moe.routed_scaling_factor,
@@ -262,8 +264,10 @@ def test_low_batch_ffn_builds(layer):
     (`deepseek_v41/nvidia/specialized_decode/moe/`) and compile for every
     width when the layer is bound, so a change there that breaks them fails
     here."""
-    _, _, ffn = layer
+    moe, _, ffn = layer
     assert ffn is not None
+    impl = moe.experts.routed_experts.quant_method.moe_kernel.fused_experts
+    assert ffn.intermediate == impl.intermediate_size_per_partition
 
 
 @pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
