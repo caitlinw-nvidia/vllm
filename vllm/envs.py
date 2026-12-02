@@ -341,6 +341,11 @@ if TYPE_CHECKING:
     VLLM_KV_CONTIG_ALLOC: bool = False
     VLLM_KV_CONTIG_POOL: bool = False
     VLLM_ASYNC_KV_LOAD_PREFILL_RESERVE_CHUNKS: str = "0"
+    VLLM_SHORT_PREFILL_SLOT: bool = False
+    VLLM_SHORT_PREFILL_SLOT_RECHECK: str | None = None
+    VLLM_SHORT_PREFILL_SLOT_RECHECK_JITTER: str | None = None
+    VLLM_SHORT_PREFILL_SLOT_MAX_LOOKUPS: str | None = None
+    VLLM_SHORT_PREFILL_SLOT_LOG_S: str | None = None
     VLLM_WSL2_ENABLE_PIN_MEMORY: bool = False
     VLLM_DISABLE_LOG_LOGO: bool = False
     VLLM_LORA_DISABLE_PDL: bool = False
@@ -2360,6 +2365,32 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_ASYNC_KV_LOAD_PREFILL_RESERVE_CHUNKS": lambda: os.getenv(
         "VLLM_ASYNC_KV_LOAD_PREFILL_RESERVE_CHUNKS", "0"
     ),
+    # Keep one long-prefill slice (long_prefill_token_threshold tokens) of the
+    # token budget for short waiting requests while long prefill chunks would
+    # fill it. See vllm/v1/core/sched/short_prefill_slot.py.
+    "VLLM_SHORT_PREFILL_SLOT": lambda: (
+        os.getenv("VLLM_SHORT_PREFILL_SLOT", "0").strip().lower()
+        in ("1", "true", "yes", "on")
+    ),
+    # Integer knobs of VLLM_SHORT_PREFILL_SLOT, read as strings: unset or not
+    # an integer keeps the default.
+    # Steps a waiting request found long is passed without repeating its
+    # prefix lookup (default 32).
+    "VLLM_SHORT_PREFILL_SLOT_RECHECK": lambda: os.getenv(
+        "VLLM_SHORT_PREFILL_SLOT_RECHECK"
+    ),
+    # Up to this many more steps (by request ID) for that memo, so a cohort
+    # found long together is not looked up again on one step (default 0).
+    "VLLM_SHORT_PREFILL_SLOT_RECHECK_JITTER": lambda: os.getenv(
+        "VLLM_SHORT_PREFILL_SLOT_RECHECK_JITTER"
+    ),
+    # Cap on the waiting scan's synchronous connector lookups per armed step
+    # (default 0: no cap).
+    "VLLM_SHORT_PREFILL_SLOT_MAX_LOOKUPS": lambda: os.getenv(
+        "VLLM_SHORT_PREFILL_SLOT_MAX_LOOKUPS"
+    ),
+    # Interval in seconds of the per-engine counter line (default 60).
+    "VLLM_SHORT_PREFILL_SLOT_LOG_S": lambda: os.getenv("VLLM_SHORT_PREFILL_SLOT_LOG_S"),
     # On WSL2 with a compatible kernel (>= 4.19.121), pinned memory is
     # supported but disabled by default due to a small performance regression.
     # Set to 1 when pinned memory or UVA is required (e.g. CPU offloading
@@ -2641,6 +2672,11 @@ def compile_factors() -> dict[str, object]:
         "VLLM_KV_CONTIG_POOL",
         # Changes scheduling, not generated code.
         "VLLM_ASYNC_KV_LOAD_PREFILL_RESERVE_CHUNKS",
+        "VLLM_SHORT_PREFILL_SLOT",
+        "VLLM_SHORT_PREFILL_SLOT_RECHECK",
+        "VLLM_SHORT_PREFILL_SLOT_RECHECK_JITTER",
+        "VLLM_SHORT_PREFILL_SLOT_MAX_LOOKUPS",
+        "VLLM_SHORT_PREFILL_SLOT_LOG_S",
         "LOCAL_RANK",
         "CUDA_VISIBLE_DEVICES",
         "NO_COLOR",

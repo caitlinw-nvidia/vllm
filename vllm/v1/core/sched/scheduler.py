@@ -48,6 +48,7 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched import short_prefill_slot
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -563,6 +564,10 @@ class Scheduler(SchedulerInterface):
         # Workers poll for finished transfers while it is non-empty.
         self._kv_transfer_req_ids: set[str] = set()
 
+        # VLLM_SHORT_PREFILL_SLOT=1 (v1/core/sched/short_prefill_slot.py):
+        # one long-prefill slice of the budget kept for short waiting requests.
+        self._short_slot = short_prefill_slot.ShortSlot.create(self)
+
     def _drafts_unused(
         self, request: Request, num_computed_tokens: int, num_new_tokens: int
     ) -> bool:
@@ -612,6 +617,58 @@ class Scheduler(SchedulerInterface):
         return max(
             1, request.num_output_placeholder_steps * self.num_sampled_tokens_per_step
         )
+
+    def _short_slot_topup(
+        self,
+        slot_step: short_prefill_slot.ShortSlotStep,
+        token_budget: int,
+        input_budget: int,
+        scheduled_running_reqs: list[Request],
+        req_to_new_blocks: dict[str, KVCacheBlocks],
+        num_scheduled_tokens: dict[str, int],
+        draft_slots: int,
+    ) -> tuple[int, int, bool, bool]:
+        """VLLM_SHORT_PREFILL_SLOT: schedule the running long chunks held for the
+        reserve, in running order, with the budget the waiting scan left.
+        `draft_slots` is schedule()'s per-request draft-slot reserve.
+        Returns the budgets left, whether any chunk was scheduled, and whether
+        drafts proposed after this step may be used by a scheduled chunk."""
+        topped = blocked = drafts_needed = False
+        held, slot_step.held = slot_step.held, []
+        for request, want in held:
+            if (
+                request.status != RequestStatus.RUNNING
+                or request.request_id in num_scheduled_tokens
+            ):
+                continue  # preempted, or already scheduled
+            if blocked or token_budget <= 0 or input_budget <= draft_slots:
+                slot_step.held.append((request, want))  # still held this step
+                continue
+            num_new_tokens = min(want, token_budget, input_budget - draft_slots)
+            new_blocks = self.kv_cache_manager.allocate_slots(
+                request,
+                num_new_tokens,
+                num_lookahead_tokens=self.num_lookahead_tokens,
+            )
+            if new_blocks is None:
+                # No preemption here (stock would have allocated it before the
+                # waiting scan, preempting if needed): it waits for the next
+                # step. Counted as topup_fail.
+                blocked = True
+                slot_step.topup_failed += 1
+                slot_step.held.append((request, want))
+                continue
+            scheduled_running_reqs.append(request)
+            req_to_new_blocks[request.request_id] = new_blocks
+            num_scheduled_tokens[request.request_id] = num_new_tokens
+            token_budget -= num_new_tokens
+            input_budget -= num_new_tokens + draft_slots
+            slot_step.topup_tokens += num_new_tokens
+            topped = True
+            drafts_needed = drafts_needed or not self._drafts_unused(
+                request, request.num_computed_tokens, num_new_tokens
+            )
+        return token_budget, input_budget, topped, drafts_needed
 
     def _mamba_block_aligned_split(
         self,
@@ -840,6 +897,17 @@ class Scheduler(SchedulerInterface):
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
 
+        # VLLM_SHORT_PREFILL_SLOT: keep one long-prefill slice for short waiting
+        # requests on this step if one may be waiting; None: a stock step.
+        slot_step = (
+            self._short_slot.begin_step(self)
+            if self._short_slot is not None
+            and long_prefill_token_threshold > 0
+            and not defer_prefills
+            and self._pause_state == PauseState.UNPAUSED
+            else None
+        )
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -876,6 +944,12 @@ class Scheduler(SchedulerInterface):
                 request.num_tokens_with_spec
                 + request.num_output_placeholders
                 - request.num_computed_tokens
+            )
+            # VLLM_SHORT_PREFILL_SLOT: a long chunk has more than T tokens left.
+            slot_long = (
+                slot_step is not None
+                and num_new_tokens > slot_step.threshold
+                and not request.has_encoder_inputs
             )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
@@ -943,6 +1017,18 @@ class Scheduler(SchedulerInterface):
                 # allow the lower-priority requests to be scheduled.
                 req_index += 1
                 continue
+
+            if slot_long:
+                # VLLM_SHORT_PREFILL_SLOT: long chunks leave the reserve to
+                # short waiting requests; one that does not fit is held this
+                # step and gets any unused budget back after the waiting scan.
+                assert slot_step is not None
+                num_new_tokens = slot_step.clip_running(
+                    request, num_new_tokens, token_budget
+                )
+                if num_new_tokens == 0:
+                    req_index += 1
+                    continue
 
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
@@ -1158,6 +1244,48 @@ class Scheduler(SchedulerInterface):
                 if not request_queue or (
                     not loads_only and input_budget <= draft_slots
                 ):
+                    if (
+                        slot_step is not None
+                        and not loads_only
+                        and not request_queue
+                        and slot_step.release(token_budget)
+                    ):
+                        # VLLM_SHORT_PREFILL_SLOT: the scan has run out of
+                        # requests with part of the reserve unused. It goes back
+                        # to the long chunks: the held running ones first, then
+                        # one more pass over the deferred waiting ones.
+                        token_budget, input_budget, topped, topped_drafts = (
+                            self._short_slot_topup(
+                                slot_step,
+                                token_budget,
+                                input_budget,
+                                scheduled_running_reqs,
+                                req_to_new_blocks,
+                                num_scheduled_tokens,
+                                draft_slots,
+                            )
+                        )
+                        prefill_scheduled |= topped
+                        drafts_needed = drafts_needed or topped_drafts
+                        if (
+                            slot_step.deferred_long
+                            and token_budget > 0
+                            and input_budget > draft_slots
+                        ):
+                            assert self._short_slot is not None
+                            self._short_slot.rescans += 1
+                            slot_step.rescanned = True
+                            self.kv_holding_waiting.prepend_requests(
+                                step_skipped_kv_holding
+                            )
+                            self.waiting.prepend_requests(step_skipped_waiting)
+                            self.async_kv_waiting.prepend_requests(
+                                step_skipped_async_kv
+                            )
+                            step_skipped_kv_holding.clear()
+                            step_skipped_waiting.clear()
+                            step_skipped_async_kv.clear()
+                            continue
                     break
 
                 request = request_queue.peek_request()
@@ -1185,6 +1313,20 @@ class Scheduler(SchedulerInterface):
                     )
                 ):
                     # Scheduling would exceed max_loras, skip.
+                    skip_request(request_queue)
+                    continue
+
+                if (
+                    slot_step is not None
+                    and request.num_computed_tokens == 0
+                    and (
+                        slot_step.memo_skip(request, token_budget, self.current_step)
+                        or (self.connector is not None and slot_step.lookup_capped())
+                    )
+                ):
+                    # VLLM_SHORT_PREFILL_SLOT: found long within the recheck
+                    # window and no long budget is left, or (v2, optional) the
+                    # step's store lookups are at their cap: pass it unlooked-up.
                     skip_request(request_queue)
                     continue
 
@@ -1222,11 +1364,15 @@ class Scheduler(SchedulerInterface):
                         block_aligned_local = (
                             num_new_local_computed_tokens - partial_tail
                         )
+                        slot_t0 = time.perf_counter() if slot_step is not None else 0.0
                         ext_tokens, load_kv_async = (
                             self.connector.get_num_new_matched_tokens(
                                 request, block_aligned_local
                             )
                         )
+                        if slot_step is not None:
+                            # VLLM_SHORT_PREFILL_SLOT: the scan's store lookups.
+                            slot_step.note_lookup(time.perf_counter() - slot_t0)
                         if request.skip_reading_external_kv:
                             ext_tokens, load_kv_async = 0, False
 
@@ -1516,6 +1662,33 @@ class Scheduler(SchedulerInterface):
                         skip_request(request_queue)
                         continue
 
+                # VLLM_SHORT_PREFILL_SLOT: short requests (at most T tokens left
+                # once hits are counted) take the reserve first; a long one takes
+                # at most the budget beyond what is left of it, and one that does
+                # not fit is deferred before its blocks or its load are taken.
+                slot_short = False
+                if slot_step is not None:
+                    if (
+                        request.num_tokens - num_computed_tokens > slot_step.threshold
+                        and not request.has_encoder_inputs
+                    ):
+                        slot_tokens = slot_step.clip_waiting(
+                            request,
+                            num_new_tokens,
+                            token_budget,
+                            load_kv_async,
+                            did_prefix_cache_lookup,
+                            self.current_step,
+                        )
+                        if slot_tokens is None:
+                            if did_prefix_cache_lookup:
+                                self._set_kv_fetch_stage(request, None)
+                            skip_request(request_queue)
+                            continue
+                        num_new_tokens = slot_tokens
+                    else:
+                        slot_short = True
+
                 # During async KV load, no forward pass is run yet.
                 # Allocate speculative lookahead slots later to avoid
                 # mismatching local and remote block counts.
@@ -1660,6 +1833,9 @@ class Scheduler(SchedulerInterface):
                         )
                     self._reserve_parked(request)
                     self._set_kv_fetch_stage(request, KV_FETCH_IN_PROGRESS)
+                    if slot_short:
+                        assert slot_step is not None
+                        slot_step.short_loads += 1
                     skip_request(request_queue)
                     continue
 
@@ -1690,6 +1866,9 @@ class Scheduler(SchedulerInterface):
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
                 input_budget -= num_new_tokens + draft_slots
+                if slot_short:
+                    assert slot_step is not None
+                    slot_step.admit_short(num_new_tokens)
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
                 self._set_kv_fetch_stage(request, None)
@@ -1738,6 +1917,27 @@ class Scheduler(SchedulerInterface):
             if not defer_prefills:
                 _, num_waiting = self.get_request_counts()
                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
+
+        if slot_step is not None:
+            # VLLM_SHORT_PREFILL_SLOT: the budget the waiting scan left goes to
+            # the running long chunks held for the reserve.
+            slot_step.release(token_budget)
+            if slot_step.held:
+                token_budget, input_budget, topped, topped_drafts = (
+                    self._short_slot_topup(
+                        slot_step,
+                        token_budget,
+                        input_budget,
+                        scheduled_running_reqs,
+                        req_to_new_blocks,
+                        num_scheduled_tokens,
+                        draft_slots,
+                    )
+                )
+                prefill_scheduled |= topped
+                drafts_needed = drafts_needed or topped_drafts
+        if self._short_slot is not None:
+            self._short_slot.end_step(slot_step, token_budget)
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
