@@ -12,7 +12,7 @@ The MiniMax-M3-preview config selects a single set of branches:
       "index" attention branch.
 """
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from functools import partial
 from typing import TYPE_CHECKING, cast
 
@@ -130,6 +130,7 @@ from vllm.v1.kv_cache_interface import (
     get_kv_quant_mode,
 )
 
+from .low_batch_decode import low_batch_decode_config
 from .mega_moe import (
     MiniMaxM3MegaMoEExperts,
     mega_moe_expert_params_mapping,
@@ -142,6 +143,9 @@ from .specialized_decode import specialized_decode_config
 if TYPE_CHECKING:
     from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import GemmRsAr
 
+    from .low_batch_decode.attention import LowBatchAttention
+    from .low_batch_decode.moe import LowBatchFfn
+    from .low_batch_decode.runtime.decode import LowBatchDecode
     from .sparse_attention_msa import MiniMaxM3SparseMSANvfp4Impl
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
 
@@ -628,6 +632,10 @@ class MiniMaxM3MoE(nn.Module):
         )
 
         self.shared_experts: MiniMaxM3MLP | None = None
+        # Under decode_backend=low_batch MiniMaxM3Model sets the flag, and
+        # process_weights_after_loading builds the low-batch FFN.
+        self.use_low_batch_ffn = False
+        self.low_batch_ffn: LowBatchFfn | None = None
         if self.use_mega_moe:
             self._init_mega_moe_experts(config, quant_config, prefix)
             return
@@ -737,6 +745,17 @@ class MiniMaxM3MoE(nn.Module):
             not self.use_mega_moe
             and self.experts.moe_config.should_defer_moe_finalize(num_tokens)
         )
+
+    def process_weights_after_loading(self) -> None:
+        if self.use_low_batch_ffn:
+            from .low_batch_decode.moe import LowBatchFfn, unsupported_reason
+
+            if (reason := unsupported_reason(self)) is not None:
+                raise ValueError(
+                    "decode_backend=low_batch: the low-batch FFN cannot take "
+                    f"this MoE layer ({reason})."
+                )
+            self.low_batch_ffn = LowBatchFfn(self)
 
     def forward_unfinalized(self, hidden_states: torch.Tensor) -> MoEOutput:
         """`forward` with the routed top-k reduction and all-reduce left open."""
@@ -1093,6 +1112,11 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
             raise ValueError(f"Duplicate layer name: {self.layer_name}")
         compilation_config.static_forward_context[self.layer_name] = self
         self.kv_cache = torch.tensor([])  # replaced by bind_kv_cache
+        # Under decode_backend=low_batch the decode executor sets the flag,
+        # and the decoder layer's process_weights_after_loading builds the
+        # low-batch path.
+        self.use_low_batch_attention = False
+        self.low_batch_attention: LowBatchAttention | None = None
 
         self.use_qkv_fused_epilogue = _supports_qkv_fused_epilogue(self)
         self.qkv_fused_epilogue_min_tokens = _qkv_fused_epilogue_min_tokens(
@@ -1263,7 +1287,10 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor | QuantizedActivation,
+        low_batch: Callable[..., torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        """`low_batch`, when given, takes over after the KV insert: it gets
+        q, index_q and the KV and index caches and returns o_proj's output."""
         cos_sin_cache = self.rotary_emb.cos_sin_cache
         rotary_dim = self.rotary_emb.rotary_dim
         eps = self.q_norm.variance_epsilon
@@ -1360,6 +1387,10 @@ class MiniMaxM3SparseAttention(nn.Module, AttentionLayerBase):
                 write_qkv=not q_is_fp8,
             )
 
+        if low_batch is not None:
+            return low_batch(
+                q, index_q, self.kv_cache, self.indexer.index_cache.kv_cache
+            )
         attn_output: torch.Tensor | QuantizedActivation
         if dtype == torch.bfloat16 and self.uses_mxfp8_attn_output():
             attn_output = self._attention_mxfp8(q, index_q, num_tokens, device)
@@ -1523,6 +1554,21 @@ class MiniMaxM3DecoderLayer(nn.Module):
             is_sparse_attention_layer,
             self.self_attn.qkv_proj,
         )
+
+    def process_weights_after_loading(self) -> None:
+        # Here rather than on the attention layer, so that the loader's
+        # attention pass does not change when the setting is off. The
+        # low-batch kernels read the E4M3 query of the CUTLASS decode and an
+        # NVFP4 index cache.
+        attn = self.self_attn
+        if (
+            getattr(attn, "use_low_batch_attention", False)
+            and getattr(attn.impl, "use_cutlass_decode", False)
+            and attn.indexer_kv_dtype == "nvfp4"
+        ):
+            from .low_batch_decode.attention import build_low_batch_attention
+
+            attn.low_batch_attention = build_low_batch_attention(attn)
 
     def forward(
         self,
@@ -1725,10 +1771,26 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             layer.fuse_input_allreduce = idx > 0 and prev_defers
             prev_defers = layer.ffn_all_reduce_deferred
         self.fuse_final_norm_allreduce = prev_defers
-        if current_platform.is_cuda():
+        deferring = (
             self._init_fused_moe_finalize(vllm_config)
+            if current_platform.is_cuda()
+            else []
+        )
+        # decode_backend=low_batch: a decode executor over the layers.
+        self.low_batch_decode: LowBatchDecode | None = None
+        if low_batch_decode_config(vllm_config):
+            if not deferring:
+                raise ValueError(
+                    "decode_backend=low_batch needs MoE layers whose finalize "
+                    "the next layer's fused all-reduce + norm takes."
+                )
+            for moe in deferring:
+                moe.use_low_batch_ffn = True
+            from .low_batch_decode.runtime import decode as low_batch_runtime
 
-    def _init_fused_moe_finalize(self, vllm_config: VllmConfig) -> None:
+            self.low_batch_decode = low_batch_runtime.LowBatchDecode(self)
+
+    def _init_fused_moe_finalize(self, vllm_config: VllmConfig) -> list[MiniMaxM3MoE]:
         """Let small batches leave a MoE's top-k finalize to the next layer's
         input norm, which already fuses the TP all-reduce, and have it quantize
         the normed rows to the MXFP8 its qkv_proj reads.
@@ -1736,7 +1798,8 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         Each MoE whose successor can take the output gets the hint here, and
         `defers_finalize` decides per call. The final norm feeds the LM head
         in BF16, so the last layer keeps its own finalize. Builds a collective
-        kernel: every TP rank decides alike.
+        kernel: every TP rank decides alike. Returns the MoE layers that defer
+        (empty when none can).
         """
         from vllm.models.minimax_m3.nvidia.ops.finalize_allreduce_norm import (
             init_fused_moe_finalize,
@@ -1744,7 +1807,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         )
 
         if not supports_fused_moe_finalize(vllm_config):
-            return
+            return []
         from .specialized_decode import fused_finalize_max_tokens
 
         max_tokens = fused_finalize_max_tokens(
@@ -1760,7 +1823,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             and layer.block_sparse_moe.defer_finalize(max_tokens)
         ]
         if not deferring:
-            return
+            return []
         # The modular experts return the router's FP32 routing weights; the
         # monolithic kernel routes itself in BF16.
         experts_cls = getattr(
@@ -1778,6 +1841,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
             max_tokens,
             len(deferring),
         )
+        return deferring
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
@@ -1827,18 +1891,31 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         # finishes the previous FFN's deferred all-reduce, so it is read there.
         # Cloned, as the norms may update `residual` in place.
         aux_hidden_states: list[torch.Tensor] = []
-        for idx, layer in enumerate(
-            self.layers[self.start_layer : self.end_layer], start=self.start_layer
-        ):
-            hidden_states, residual = layer.forward_input_norm(hidden_states, residual)
-            # A later PP stage's start boundary is captured by the stage before.
-            if idx in self.aux_hidden_state_layers and (
-                idx > self.start_layer or get_pp_group().is_first_rank
-            ):
-                aux_hidden_states.append(residual.clone())
-            hidden_states, residual = layer.forward_after_input_norm(
-                positions, hidden_states, residual
+        low_batch = self.low_batch_decode
+        step = (
+            None
+            if low_batch is None
+            else low_batch.plan(positions, intermediate_tensors)
+        )
+        if step is not None:
+            hidden_states, residual = step.run(
+                hidden_states, positions, aux_hidden_states
             )
+        else:
+            for idx, layer in enumerate(
+                self.layers[self.start_layer : self.end_layer], start=self.start_layer
+            ):
+                hidden_states, residual = layer.forward_input_norm(
+                    hidden_states, residual
+                )
+                # A later PP stage's start boundary is captured by the stage before.
+                if idx in self.aux_hidden_state_layers and (
+                    idx > self.start_layer or get_pp_group().is_first_rank
+                ):
+                    aux_hidden_states.append(residual.clone())
+                hidden_states, residual = layer.forward_after_input_norm(
+                    positions, hidden_states, residual
+                )
         if forward_context is not None:
             forward_context.is_padding = is_padding
 
@@ -1932,8 +2009,19 @@ class MiniMaxM3SparseForCausalLM(
         self.config = config
         self.quant_config = quant_config
         # decode_backend=latency_specialized: a decode executor over self.model, built
-        # by the model state once the weights are loaded.
-        self.specialized_decode_config = specialized_decode_config(vllm_config)
+        # by the model state once the weights are loaded. decode_backend=low_batch
+        # selects the low-batch decode instead, which MiniMaxM3Model builds.
+        extra = vllm_config.additional_config
+        backend = (
+            extra.get("decode_backend", "auto") if isinstance(extra, dict) else "auto"
+        )
+        if backend not in ("auto", "latency_specialized", "low_batch"):
+            raise ValueError(
+                "Supported decode_backend values are auto/latency_specialized/low_batch"
+            )
+        self.specialized_decode_config = (
+            None if backend == "low_batch" else specialized_decode_config(vllm_config)
+        )
         self.specialized_decode: SpecializedDecode | None = None
         if self.specialized_decode_config is not None:
             # Only then does the model pick its model state; otherwise the model runner
