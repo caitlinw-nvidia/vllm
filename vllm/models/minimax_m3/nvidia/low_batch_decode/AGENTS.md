@@ -68,6 +68,7 @@ modules. The configuration decides this, so every rank agrees.
 | `moe/front_cute.py` | Routing + per-token NVFP4 input + routing record in one launch, one build per width (8, 16, 32 rows) |
 | `moe/gemm_cute.py` | Routed FC1 (SwiGLU-OAI epilogue, FC2's input quantized per token tile) and FC2 on persistent `tcgen05` NVFP4 GEMMs |
 | `moe/shared_cute.py` | The MXFP8 shared expert: input quantization, split-K FC1, SwiGLU-OAI + MXFP8, FC2 on the same GEMM, up to four 8-row tiles |
+| `kernels/` | The fused attention front (`front.py`, `front_kernel.py`, `_dtypes.py`): #66324's front stage with NVFP4 KV and index-K stores; its peer transport, exchange, target and MXFP8 weight modules are imported from `specialized_decode/kernels/` |
 
 The routing record (`build_record` and its helpers, the ready words), the
 persistent GEMM skeleton (`RoutedExpertGemm`: `gather_b_warp`,
