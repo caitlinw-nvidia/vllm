@@ -34,6 +34,7 @@ from vllm.models.minimax_m3.nvidia.msa_cutlass_sparse_decode import (
     msa_cutlass_sparse_decode,
     nvfp4_kv_cache_views,
     prepare_decode_metadata,
+    q8kv4_padded_q_heads,
     should_prepare_decode_metadata,
     uses_q8kv4_decode,
 )
@@ -919,6 +920,9 @@ def test_nvfp4_kv_cache_views_address_head_slots() -> None:
         pytest.param(64, 4, 1, 1, True, id="tp1-small-batch-query-len-1"),
         pytest.param(64, 4, 8, 8, False, id="tp1-query-len-8"),
         pytest.param(16, 1, 16, 4, True, id="tp4-query-len-4"),
+        # 8 Q heads per KV head: the kernel's 8-head variant (TP8, and TP16
+        # zero-padded to 8).
+        pytest.param(8, 1, 16, 4, True, id="tp8-query-len-4"),
         # 1024 x 8 x 16 = 131072 query-head rows, past the kv_mode 3 work list.
         pytest.param(16, 1, 512, 8, True, id="tp4-query-len-8-1024-requests"),
     ],
@@ -1101,8 +1105,12 @@ def _make_prefill_metadata(
 
 
 def _skip_without_q8kv4_prefill(num_q_heads: int, num_kv_heads: int) -> None:
+    """Skip unless the Q8KV4 prefill runs here for this layout (zero-padded to
+    16 Q heads per KV head, as the NVFP4 impl runs it)."""
+    padded_q_heads = q8kv4_padded_q_heads(num_q_heads, num_kv_heads, prefill=True)
+    assert padded_q_heads is not None
     blocker = sparse_attention_msa_module._q8kv4_prefill_blocker(
-        num_q_heads, num_kv_heads, BLOCK_SIZE, TOPK
+        padded_q_heads, num_kv_heads, BLOCK_SIZE, TOPK
     )
     if blocker is not None:
         pytest.skip(blocker)
@@ -1110,7 +1118,13 @@ def _skip_without_q8kv4_prefill(num_q_heads: int, num_kv_heads: int) -> None:
 
 @pytest.mark.parametrize(
     ("num_q_heads", "num_kv_heads"),
-    [pytest.param(64, 4, id="tp1"), pytest.param(16, 1, id="tp4")],
+    [
+        pytest.param(64, 4, id="tp1"),
+        pytest.param(16, 1, id="tp4"),
+        # Fewer than 16 Q heads per KV head: zero-padded to 16.
+        pytest.param(8, 1, id="tp8"),
+        pytest.param(4, 1, id="tp16"),
+    ],
 )
 def test_msa_prefill_nvfp4_matches_triton_on_dequantized_cache(
     num_q_heads: int,
@@ -1120,7 +1134,8 @@ def test_msa_prefill_nvfp4_matches_triton_on_dequantized_cache(
     """MSA prefill reads NVFP4 pages as their exact dequantized values,
     including chunked prefill over cached context, with the fp8 q the fused
     insert writes (the only q it writes on this path), on the CUTLASS Q8KV4
-    kernel."""
+    kernel; ranks with fewer than 16 Q heads per KV head (TP8, TP16) run it
+    zero-padded."""
     _skip_without_q8kv4_prefill(num_q_heads, num_kv_heads)
     torch.manual_seed(0)
     q_lens = [300, 128, 77]
@@ -1251,39 +1266,52 @@ def test_msa_prefill_reads_the_e4m3_query_over_an_fp8_cache(
     _assert_close_fp8_prefill(actual, expected)
 
 
-def test_nvfp4_kv_cache_never_takes_a_bf16_query() -> None:
-    """NVFP4 attention always reads an E4M3 q on the CUTLASS Q8KV4 kernels, and
-    a head layout either kernel cannot serve fails at init."""
+def test_nvfp4_kv_cache_never_takes_a_bf16_query(default_vllm_config) -> None:
+    """NVFP4 attention always reads an E4M3 q on the CUTLASS Q8KV4 kernels:
+    fewer Q heads per KV head than a kernel serves are zero-padded, and a head
+    layout neither kernel can serve fails at init."""
     assert uses_q8kv4_decode(kv_cache_dtype="nvfp4", num_q_heads=16, num_kv_heads=1)
     assert not uses_q8kv4_decode(
         kv_cache_dtype="fp8_e4m3", num_q_heads=16, num_kv_heads=1
     )
+    # 4 Q heads per KV head (TP16) decode zero-padded to 8.
+    assert uses_q8kv4_decode(kv_cache_dtype="nvfp4", num_q_heads=4, num_kv_heads=1)
     with pytest.raises(ValueError, match="Q8KV4"):
-        uses_q8kv4_decode(kv_cache_dtype="nvfp4", num_q_heads=4, num_kv_heads=1)
-    # 8 Q heads per KV head (TP8) decodes on Q8KV4, but Q8KV4 cannot prefill it.
-    with pytest.raises(ValueError, match="CUTLASS Q8KV4 prefill"):
-        MiniMaxM3SparseMSANvfp4Impl(
-            num_heads=8,
-            head_size=HEAD_DIM,
-            scale=SM_SCALE,
-            num_kv_heads=1,
-            topk_blocks=TOPK,
-            sparse_block_size=BLOCK_SIZE,
-        )
+        uses_q8kv4_decode(kv_cache_dtype="nvfp4", num_q_heads=32, num_kv_heads=1)
+    common = dict(
+        head_size=HEAD_DIM,
+        scale=SM_SCALE,
+        num_kv_heads=1,
+        topk_blocks=TOPK,
+        sparse_block_size=BLOCK_SIZE,
+    )
+    with pytest.raises(ValueError, match="CUTLASS MSA sparse decode"):
+        MiniMaxM3SparseMSANvfp4Impl(num_heads=32, **common)
+    _skip_without_q8kv4_prefill(8, 1)
+    # 8 Q heads per KV head (TP8) decode as they are and prefill zero-padded.
+    impl = MiniMaxM3SparseMSANvfp4Impl(num_heads=8, **common)
+    assert (impl.decode_q_heads, impl.prefill_q_heads) == (8, 16)
 
 
 @pytest.mark.parametrize(
     "architecture",
     ["MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"],
 )
-def test_nvfp4_kv_cache_with_tp8_fails_at_config_time(architecture: str) -> None:
-    """An NVFP4 KV cache needs 16 query heads per KV head on each rank: the config
-    check rejects TP8 (8 per KV head) before the workers start; TP1/2/4 and other
-    KV cache dtypes pass."""
+def test_nvfp4_kv_cache_config_check_pads_tp8_and_tp16(
+    architecture: str, caplog_vllm
+) -> None:
+    """On CUDA an NVFP4 KV cache runs with up to 16 query heads per KV head on
+    each rank: TP8 and TP16 pass, logging how much attention compute the zero
+    padding costs, while 32 per KV head fails before the workers start; TP1/2/4
+    and other KV cache dtypes pass silently."""
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
-    def vllm_config(tensor_parallel_size: int, cache_dtype: str) -> SimpleNamespace:
-        text_config = SimpleNamespace(num_attention_heads=64, num_key_value_heads=4)
+    def vllm_config(
+        tensor_parallel_size: int, cache_dtype: str, num_kv_heads: int = 4
+    ) -> SimpleNamespace:
+        text_config = SimpleNamespace(
+            num_attention_heads=64, num_key_value_heads=num_kv_heads
+        )
         return SimpleNamespace(
             model_config=SimpleNamespace(hf_text_config=text_config),
             cache_config=SimpleNamespace(cache_dtype=cache_dtype),
@@ -1293,9 +1321,14 @@ def test_nvfp4_kv_cache_with_tp8_fails_at_config_time(architecture: str) -> None
     verify = MODELS_CONFIG_MAP[architecture].verify_and_update_config
     for tensor_parallel_size in (1, 2, 4):
         verify(vllm_config(tensor_parallel_size, "nvfp4"))
-    verify(vllm_config(8, "fp8"))
-    with pytest.raises(ValueError, match="NVFP4 KV cache with tensor_parallel_size=8"):
-        verify(vllm_config(8, "nvfp4"))
+    verify(vllm_config(16, "fp8"))
+    assert "zero-padded" not in caplog_vllm.text
+    verify(vllm_config(8, "nvfp4"))
+    verify(vllm_config(16, "nvfp4"))
+    assert "50% of the prefill and 0% of the decode" in caplog_vllm.text
+    assert "75% of the prefill and 50% of the decode" in caplog_vllm.text
+    with pytest.raises(ValueError, match="NVFP4 KV cache with tensor_parallel_size=1"):
+        verify(vllm_config(1, "nvfp4", num_kv_heads=2))
 
 
 def test_msa_triton_decode_fallback_reads_dequantized_query_fp8() -> None:

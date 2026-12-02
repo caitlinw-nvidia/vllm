@@ -145,6 +145,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.kernels.linear.cute_dsl.gemm_rs_ar import GemmRsAr
 
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
+    from .specialized_decode.runtime.w16_decode import W16Decode, W16Step
 
 logger = init_logger(__name__)
 
@@ -1555,7 +1556,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
-        decode_step: "DecodeStep | None" = None,
+        decode_step: "DecodeStep | W16Step | None" = None,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
@@ -1699,7 +1700,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         # decode_backend=latency_specialized: a decode executor over self.model, built
         # by the model state once the weights are loaded.
         self.specialized_decode_config = specialized_decode_config(vllm_config)
-        self.specialized_decode: SpecializedDecode | None = None
+        self.specialized_decode: SpecializedDecode | W16Decode | None = None
         if self.specialized_decode_config is not None:
             # Only then does the model pick its model state; otherwise the model runner
             # resolves it as it did before.
@@ -1728,7 +1729,7 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
-    def build_specialized_decode(self) -> "SpecializedDecode":
+    def build_specialized_decode(self) -> "SpecializedDecode | W16Decode":
         from .specialized_decode.runtime.decode import SpecializedDecode
 
         assert self.specialized_decode_config is not None
@@ -1756,6 +1757,9 @@ class MiniMaxM3SparseForCausalLM(nn.Module, SupportsPP, SupportsEagle3):
         decode = self.specialized_decode
         if decode is None:
             return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+        if getattr(decode, "verify", False):
+            # The W16 in-graph verify reads the step's drafts from its token ids.
+            decode.bind_input_ids(input_ids)
         step = decode.plan(positions, intermediate_tensors)
         return self.model(
             input_ids,

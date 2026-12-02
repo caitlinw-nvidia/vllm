@@ -127,21 +127,46 @@ class MiniMaxM3SparseConfig(VerifyAndUpdateConfig):
 
         if not get_kv_quant_mode(vllm_config.cache_config.cache_dtype).is_nvfp4:
             return
-        # The NVFP4 KV attention kernels (MSA's CUTLASS Q8KV4 prefill) need 16
-        # query heads per KV head on each rank; fail before the workers start.
+        # The NVFP4 KV attention kernels run 16 query heads per KV head (the
+        # CUDA decode also 8). On CUDA a rank with fewer (TP8, TP16) zero-pads
+        # them; any other layout fails here, before the workers start.
         text_config = vllm_config.model_config.hf_text_config
         tp_size = vllm_config.parallel_config.tensor_parallel_size
         num_heads = text_config.num_attention_heads // tp_size
         num_kv_heads = max(1, text_config.num_key_value_heads // tp_size)
-        if num_heads != 16 * num_kv_heads:
-            raise ValueError(
-                "MiniMax-M3 does not support an NVFP4 KV cache with "
-                f"tensor_parallel_size={tp_size} yet: each rank holds {num_heads} "
-                f"query heads over {num_kv_heads} KV head(s), and the NVFP4 "
-                "attention kernels need 16 per KV head. Use a smaller "
-                "tensor_parallel_size (with data/expert parallelism) or another "
-                "kv_cache_dtype."
+        if num_heads == 16 * num_kv_heads:
+            return
+        if current_platform.is_cuda():
+            from vllm.models.minimax_m3.nvidia.msa_cutlass_sparse_decode import (
+                q8kv4_padded_q_heads,
             )
+
+            prefill_heads = q8kv4_padded_q_heads(num_heads, num_kv_heads, prefill=True)
+            decode_heads = q8kv4_padded_q_heads(num_heads, num_kv_heads, prefill=False)
+            if prefill_heads is not None and decode_heads is not None:
+                logger.info(
+                    "MiniMax-M3 NVFP4 KV cache with tensor_parallel_size=%d: each "
+                    "rank holds %d query heads per KV head; the NVFP4 attention "
+                    "kernels run %d per KV head in prefill and %d in decode with "
+                    "the rest zero-padded, so %d%% of the prefill and %d%% of the "
+                    "decode attention compute is padding.",
+                    tp_size,
+                    num_heads // num_kv_heads,
+                    prefill_heads // num_kv_heads,
+                    decode_heads // num_kv_heads,
+                    100 - 100 * num_heads // prefill_heads,
+                    100 - 100 * num_heads // decode_heads,
+                )
+                return
+        limit = "at most" if current_platform.is_cuda() else "exactly"
+        raise ValueError(
+            "MiniMax-M3 does not support an NVFP4 KV cache with "
+            f"tensor_parallel_size={tp_size}: each rank holds {num_heads} "
+            f"query heads over {num_kv_heads} KV head(s), and the NVFP4 "
+            f"attention kernels need {limit} 16 per KV head. Use another "
+            "tensor_parallel_size (with data/expert parallelism) or another "
+            "kv_cache_dtype."
+        )
 
 
 class MistralLarge4ForCausalLM(VerifyAndUpdateConfig):

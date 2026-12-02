@@ -517,6 +517,9 @@ Some models are supported only via the [Transformers modeling backend](#transfor
     Currently, the ROCm version of vLLM supports Mistral and Mixtral only for context lengths up to 4096.
 
 !!! note
+    On NVIDIA Blackwell GPUs, `MiniMaxM3SparseForCausalLM` (MiniMax-M3.1-Flash) has an opt-in specialized decode for small decode batches, enabled with `--additional-config '{"decode_backend": "latency_specialized"}'`; the default, `auto`, runs vLLM's decode. It runs at TP4, and at TP16 on four GB300 trays with DSpark (3 draft tokens) and NVFP4 KV and index caches. See its [supported deployments](https://github.com/vllm-project/vllm/blob/main/vllm/models/minimax_m3/nvidia/specialized_decode/README.md#supported-deployments).
+
+!!! note
     Nemotron Labs Diffusion runs masked block diffusion by default. `--diffusion-config` sets `canvas_length` (default: the checkpoint's `block_size`) and `model_options` such as `selection_policy` and `confidence_threshold`; request temperatures are applied as usual. Pass `--hf-overrides '{"ar_mode": true}'` (or select `NemotronLabsDiffusionForCausalLM`) for ordinary autoregressive generation with the same checkpoint.
 
 ## List of Multimodal Language Models

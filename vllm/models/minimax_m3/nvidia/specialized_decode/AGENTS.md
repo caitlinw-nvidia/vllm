@@ -10,21 +10,23 @@ model but, with the switch on, samples its Markov chain in one kernel per
 position (`drafter.py`), fuses its norms with the next MXFP8 quantize
 (`draft_norm.py`) and reads both LM heads' logits through peer memory
 (`peer_logits.py`). The fused kernels are based on NVIDIA's low-latency
-MiniMax-M3 decode kernels.
+MiniMax-M3 decode kernels. At TP16 a second executor runs μLLM's W16 kernels
+instead (see "TP16: the W16 executor").
 
 ## Scope
 
 `specialized_decode_config` (`__init__.py`) reads the setting once, when the
 target model is built. `unsupported()` lists every requirement the deployment
-misses, and every TP rank raises with that list:
+misses (`README.md` lists them for users), and every TP rank raises with that
+list. TP16 has its own (see "TP16: the W16 executor"); at TP4:
 
 - GPU: SM100 (B200/GB200) or SM103 (B300/GB300).
 - Kernels: every kernel is CuTe DSL (`nvidia-cutlass-dsl`, a vLLM
   dependency), compiled just in time for the live device during warm-up,
   before memory profiling and CUDA graph capture. No nvcc is needed.
 - Runner: Model Runner V2, async scheduling.
-- Parallelism: TP 4 (`SUPPORTED_TP_SIZES`) over the whole world; no pipeline,
-  data (DP attention), expert or context parallelism, no micro-batching.
+- Parallelism: TP 4 over the whole world; no pipeline, data (DP attention),
+  expert or context parallelism, no micro-batching.
 - Speculative decoding: none, or DSpark with at most 7 draft tokens and
   without adaptive verification.
 - Precision: fp8 (E4M3) KV cache (`--kv-cache-dtype fp8`) and fp8 (E4M3)
@@ -52,7 +54,7 @@ off (fp8 KV + fp8 index cache), not the recipe's NVFP4 default.
 
 | File | Contents |
 | --- | --- |
-| `__init__.py` | Row caps, `DecodeConfig` (query length, cache dtypes, autotune/JIT flags), `unsupported()`, `specialized_decode_config()` |
+| `__init__.py` | Row caps, `DecodeConfig` (query length, cache dtypes, autotune/JIT flags, `w16`), `unsupported()` (TP4's and TP16's requirements), `specialized_decode_config()` |
 | `stages.py` | The stage interface: one ABC per stage, with tensor shapes and dtypes; `Stages` (implementations per stage) and `StepStages` (one per stage, for a step) |
 | `stock.py` | Every stage on the ops the stock layers run (the stock-op chain) |
 | `kernel_stages.py` | The `kernels/` registry entries behind the stage interfaces (`Kernel*` adapters) and `KernelContext` (peer transport, bound buffers, kernel instances, per-step page rows and sparse lengths) |
@@ -62,6 +64,9 @@ off (fp8 KV + fp8 index cache), not the recipe's NVFP4 default.
 | `runtime/decode.py` | `SpecializedDecode` (per-layer plans, `plan()`, `run()`), `DecodeStep`, `default_stages()`, `captures_pure_decode()` |
 | `runtime/model_state.py` | `MiniMaxM3SpecializedDecodeModelState`: builds the executor after the weights are loaded and warms it up, before memory profiling |
 | `runtime/warmup.py` | Calls each stage implementation's `warm_up` for the step rows it supports |
+| `runtime/w16_decode.py` | `W16Decode`: the TP16 whole-step executor over `kernels/w16/` (`plan()`, its step's `run()`, its collective build) |
+| `runtime/w16_verify.py` | `W16VerifyHooks`: the model-state side of the W16 in-graph verify (which steps the graph's sampling serves; vLLM's samplers for the others) |
+| `kernels/w16/` | μLLM's W16 kernels as NVRTC sources (`nvrtc.py`), their launch preparation (`*/host.py`) and weight packers (`*/weights.py`); see its `README.md` |
 | `kernels/` | The kernels and their registry (stage -> implementation + arch/TP/rows envelope); `kernels/wide.py` holds the front and o_proj GEMVs above the fused kernels' rows; each kernel family is a host module plus its CuTe DSL kernel module (`front_kernel.py`, `page_topk_kernel.py`, `sparse_decode_kernel.py`, `post/`, `o_proj/`, `moe/`) |
 
 Outside the package, `../model.py` reads the switch in
@@ -230,6 +235,45 @@ everywhere instead of sizing the collectives differently.
 Swapping a stage never changes the stock path: with the switch off nothing in
 this package runs.
 
+## TP16: the W16 executor
+
+At TP16 (four GB300 trays) `DecodeConfig.w16` selects a whole-step executor,
+`runtime/w16_decode.py` (`W16Decode`), over μLLM's W16 decode kernels in
+`kernels/w16/` (NVRTC sources, see its `README.md`). Each W16 kernel hands a
+private layout to the next, so it replaces the whole layer chain; the TP4
+stages and `KernelContext` are not used.
+
+- Steps: only FULL CUDA graph captures of a pure decode step of one request
+  of 4 rows (DSpark K = 3), once the build agreed on every rank. In the
+  graph: a step start (`control[0]` = `positions[0]`, the epoch advanced),
+  layer 0's input norm, each layer's launches in μLLM's order on vLLM's paged
+  NVFP4 KV and index-K caches (μLLM's low-context graph; its AF-SP4 graph is
+  not ported), the final norm in layer 59's all-reduce, the aux hidden
+  states. Prefill and every other step run the stock layers (whose NVFP4
+  sparse attention zero-pads a rank's 4 query heads per KV head).
+- In-graph verify (`runtime/w16_verify.py`): μLLM's LM head, token sampler
+  and cycle commit end the step and replace vLLM's LM head, top-p and
+  rejection samplers for each step whose request and sampling they
+  reproduce; other steps keep vLLM's. The model state withdraws the verify
+  from deployments it cannot serve (`deployment_problem`, e.g.
+  `--max-num-seqs` above 1). vLLM's DSpark drafter runs after the step.
+- Requirements (`unsupported()`; the others as at TP4): SM103; NVFP4 KV and
+  index-K caches without indexer context parallelism; DSpark with exactly 3
+  draft tokens; a FULL decode graph of one request (capture size 4);
+  `--num-gpu-blocks-override` of at most 116,508 (a layer's cache plane is
+  the whole per-rank pool, inserted into at int32 byte offsets); a max model
+  length of at most 8,224 pages; the per-layer-contiguous `LBHNC` KV layout.
+  NVRTC 13.4 or newer (`select_nvrtc`): the library `VLLM_W16_NVRTC_LIB`
+  names, else the one `cuda.bindings` loads or, when that one is older, the
+  CUDA toolkit's (see `kernels/w16/README.md`).
+- Build: collective and fail closed like `KernelContext.build` (MIN
+  agreement after each phase: peer memory in a fixed order, NVRTC compiles,
+  weights, residency, then the verify). The mailboxes rotate statically and
+  the epoch advances once per replay: every rank must replay the same graphs
+  equally often, and no W16 kernel may launch eagerly.
+- Validated on four GB300 trays against the stock TP16 decode: GSM8K (1,319)
+  0.9697 strict match; DSpark acceptance (real verification) within 3%.
+
 ## Serving
 
 GB300, TP4:
@@ -251,6 +295,6 @@ steps of up to 64 rows`.
 - Attention-metadata CUDA graphs (DeepSeek-V4.1's `metadata_graphs`): the
   sparse and indexer metadata builds still run eagerly each step; the CUTLASS
   sparse decode's plan cache must be audited for host reads first.
-- A low-batch target LM head / fused rejection sampler.
+- A low-batch target LM head / fused rejection sampler at TP4.
 - The fused post + MoE engine above 8 rows (the c = 2..8 steps at K = 7).
-- TP 8/16 (`unsupported()` accepts TP 4 only).
+- TP 8 (`SUPPORTED_TP_SIZES` holds 4 and, for the W16 executor, 16).

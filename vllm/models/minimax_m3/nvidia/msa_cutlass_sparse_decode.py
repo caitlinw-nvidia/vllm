@@ -33,6 +33,8 @@ _B300_EAGLE3_MAX_QUERY_LEN = 8
 _B300_EAGLE3_HEAD_GEOMETRIES = {(64, 4), (32, 2), (16, 1)}
 # Q heads per KV head the Q8KV4 NVFP4 decode kernel serves.
 _Q8KV4_GQA_RATIOS = (8, 16)
+# Q heads per KV head the Q8KV4 NVFP4 prefill kernel serves.
+_Q8KV4_PREFILL_GQA_RATIO = 16
 # Q8KV4 block-scale staging of the NVFP4 KV cache. MiniMax-M3.1 writes it with
 # unit global scales, so block scales are e4m3(amax / 6) and every
 # code * block_scale already fits E4M3: read it unstaged. Shift 3 is for block
@@ -72,6 +74,27 @@ class MSACutlassDecodeMetadata:
     page_table: torch.Tensor
 
 
+def q8kv4_padded_q_heads(
+    num_q_heads: int, num_kv_heads: int, *, prefill: bool
+) -> int | None:
+    """Return how many Q heads the Q8KV4 prefill or decode kernel runs for a
+    rank's head layout, or None if it cannot serve it.
+
+    Each KV group's Q heads are zero-padded up to the smallest group size the
+    kernel serves (16 in prefill, 8 or 16 in decode): a rank with fewer Q heads
+    per KV head (TP8, TP16) runs the kernel of the layout with that many and
+    keeps its real heads' outputs. Q heads attend independently, so the zero
+    heads never reach the real heads' outputs. None for more than 16 Q heads
+    per KV head or a head count that does not divide evenly.
+    """
+    if num_q_heads <= 0 or num_kv_heads <= 0 or num_q_heads % num_kv_heads:
+        return None
+    ratio = num_q_heads // num_kv_heads
+    ratios = (_Q8KV4_PREFILL_GQA_RATIO,) if prefill else _Q8KV4_GQA_RATIOS
+    padded_ratio = min((r for r in ratios if r >= ratio), default=None)
+    return None if padded_ratio is None else padded_ratio * num_kv_heads
+
+
 def uses_q8kv4_decode(
     *,
     kv_cache_dtype: str,
@@ -79,17 +102,15 @@ def uses_q8kv4_decode(
     num_kv_heads: int,
 ) -> bool:
     """Return whether sparse decode runs on the MSA Q8KV4 kernel: always for an
-    NVFP4 cache, which is never read with a BF16 query."""
+    NVFP4 cache, which is never read with a BF16 query. Fewer Q heads per KV
+    head than it serves are zero-padded (`q8kv4_padded_q_heads`)."""
     if not is_nvfp4_kv_cache(kv_cache_dtype):
         return False
-    if (
-        num_q_heads % num_kv_heads != 0
-        or num_q_heads // num_kv_heads not in _Q8KV4_GQA_RATIOS
-    ):
+    if q8kv4_padded_q_heads(num_q_heads, num_kv_heads, prefill=False) is None:
         raise ValueError(
             "MiniMax M3 NVFP4 KV cache decodes only on the MSA Q8KV4 kernel, "
-            f"which serves {_Q8KV4_GQA_RATIOS} Q heads per KV head; got "
-            f"{num_q_heads} Q heads over {num_kv_heads} KV heads"
+            f"which serves {_Q8KV4_GQA_RATIOS} Q heads per KV head (fewer are "
+            f"zero-padded); got {num_q_heads} Q heads over {num_kv_heads} KV heads"
         )
     return True
 

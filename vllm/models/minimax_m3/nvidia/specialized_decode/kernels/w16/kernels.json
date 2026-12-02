@@ -1,0 +1,1692 @@
+{
+ "source": {
+  "mullm_commit": "7893c5d4ea63031fe06342304d6ea68d3cd67ddd",
+  "cake_revision": "d6054ce9a289aacf054096d8cf0082fcfa3d0086",
+  "deployment": "MiniMax-M3.1-Flash FP4 on GB300: \u03bcLLM's W16 (TP16) decode over 16 GPUs (four trays)",
+  "served_form": "decode k3-synthetic-full: W16, MSA cache rule, DSpark K=3 draft, synthetic acceptance, full sampling, MoE ffn split_q per-row, attention s3a, AF-SP4 gate 196,608; ranks 0-15",
+  "kernel_pack_sha256": "2a7a9cd2f67cfd130a221bceecef4d07fcd4aa2dd7247be256d2519a80c76a52"
+ },
+ "verification_meaning": {
+  "cake_exact": "NVRTC 13.4 rebuild is byte-identical to the served cubin",
+  "hand_sass": "NVRTC 13.4 rebuild has the same SASS as the served nvcc cubin (ELF bytes differ: nvcc line tables)"
+ },
+ "builds": {
+  "allreduce/lamport": {
+   "file": "allreduce/lamport.cu",
+   "compiler": "hand-written",
+   "defines": [
+    "#define MM3_WORLD 16",
+    "#define MM3_WIDTH 6144",
+    "#define MM3_ROWS 4",
+    "#define MM3_BUFFERS 3"
+   ],
+   "source_sha256": "be203fd8d0378802903345b8d933270a389c3c3f3b06beb868212960c0a60e97",
+   "mullm_source_sha256": "980fba4dca7fb90841de1ec3e5ae96d7ffe2b659c9574d81dcfe95eb00da7621",
+   "entries": [
+    "mm3.allreduce_gemma",
+    "mm3.allreduce_moe_gemma"
+   ],
+   "kernel_symbols": [
+    "mm3_allreduce_gemma",
+    "mm3_allreduce_moe_gemma"
+   ],
+   "ranks": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+   ],
+   "launches_per_rank_graphs": 2432,
+   "served_device_sha256": "a84daf84f9a228808659b03653157338d7922262f6cea96e24730f87e16b9d93",
+   "verification": "hand_sass",
+   "mullm_build_id": "5b1aeb2abfec",
+   "mullm_family": "lamport",
+   "nvcc_options": [
+    "-lineinfo",
+    "-std=c++17"
+   ],
+   "mullm_artifact": {
+    "architecture": "sm_103a",
+    "device_compiler": "nvcc:/usr/local/cuda-13.4/bin/nvcc:nvcc: NVIDIA (R) Cuda compiler driver Copyright (c) 2005-2026 NVIDIA Corporation Built on Tue_Sep_01_08:47:20_PDT_2026 Cuda compilation tools, release 13.4, V13.4.92 Build cuda_13.4.r13.4/compiler.38855100_0",
+    "device_compiler_options": [
+     "-lineinfo",
+     "-std=c++17"
+    ],
+    "device_sha256": "a84daf84f9a228808659b03653157338d7922262f6cea96e24730f87e16b9d93",
+    "entries": [
+     {
+      "initialization_attributes": {},
+      "kernel_symbol": "mm3_allreduce_gemma",
+      "name": "mm3.allreduce_gemma",
+      "prepare_function": "prepare_mm3_allreduce_gemma"
+     },
+     {
+      "initialization_attributes": {},
+      "kernel_symbol": "mm3_allreduce_gemma",
+      "name": "mm3.allreduce_gemma_local16",
+      "prepare_function": "prepare_mm3_allreduce_gemma_local"
+     },
+     {
+      "initialization_attributes": {},
+      "kernel_symbol": "mm3_allreduce_gemma",
+      "name": "mm3.allreduce_gemma_tap",
+      "prepare_function": "prepare_mm3_allreduce_gemma_tap"
+     },
+     {
+      "initialization_attributes": {},
+      "kernel_symbol": "mm3_allreduce_gemma",
+      "name": "mm3.allreduce_gemma_tap_local16",
+      "prepare_function": "prepare_mm3_allreduce_gemma_tap_local"
+     },
+     {
+      "initialization_attributes": {},
+      "kernel_symbol": "mm3_allreduce_moe_gemma",
+      "name": "mm3.allreduce_moe_gemma",
+      "prepare_function": "prepare_mm3_allreduce_moe_gemma"
+     },
+     {
+      "initialization_attributes": {},
+      "kernel_symbol": "mm3_allreduce_moe_gemma",
+      "name": "mm3.allreduce_moe_gemma_local16",
+      "prepare_function": "prepare_mm3_allreduce_moe_gemma_local"
+     },
+     {
+      "initialization_attributes": {},
+      "kernel_symbol": "mm3_allreduce_moe_gemma",
+      "name": "mm3.allreduce_moe_gemma_tap",
+      "prepare_function": "prepare_mm3_allreduce_moe_gemma_tap"
+     },
+     {
+      "initialization_attributes": {},
+      "kernel_symbol": "mm3_allreduce_moe_gemma",
+      "name": "mm3.allreduce_moe_gemma_tap_local16",
+      "prepare_function": "prepare_mm3_allreduce_moe_gemma_tap_local"
+     }
+    ],
+    "host_compiler": "tvm-ffi:0.1.11:CXX=c++:executable=/usr/bin/aarch64-linux-gnu-g++-13:version=c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0 Copyright (C) 2023 Free Software Foundation, Inc. This is free software; see the source for copying conditions. There is NO warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.:file-prefix-map",
+    "host_sha256": "e13c65c860e735df982d9ac1e76d8dc93055657a9fbcaefc8f97bbce3775c353",
+    "schema": 4,
+    "source_id": "5b1aeb2abfecd1ca2ad4499f5e886320acdff302ea6cac937ddfe65c6ed8dde8"
+   }
+  },
+  "attention/back_route_vllm_kv": {
+   "file": "attention/back_route_vllm_kv.cu",
+   "compiler": "cake",
+   "defines": [],
+   "source_sha256": "42e8dedb0e2b856b3226d00fa44859501402ee93daf116b337da813bd553822d",
+   "mullm_source_sha256": "42e8dedb0e2b856b3226d00fa44859501402ee93daf116b337da813bd553822d",
+   "entries": [
+    "mm3c.katt_b_publish_route_otag"
+   ],
+   "kernel_symbols": [
+    "kernel_mm3c_katt_b"
+   ],
+   "verification": "GPU (one GB300): bit-identical to \u03bcLLM's served E4M3 MSA build on the same inputs under shuffled block tables (\u03bcLLM's paged parity tests); this file's generated source is the tested build's (the same SHA-256).",
+   "cpu_rebuild": "NVRTC 13.4 with nvrtc.py's options (CPU) is byte-identical to mullm_build.device_sha256",
+   "mullm_family": "att_back",
+   "nvcc_options": [],
+   "mullm_build": {
+    "commit": "7e621a14933219fafdfb285e8b6277b133a375e9",
+    "module": "kernels/cake/katt_b/authoring/weave.py",
+    "factory": "build_katt_b",
+    "arguments": {
+     "arch": "sm_103a",
+     "heads": 4,
+     "rows": 4,
+     "max_pages": 8224,
+     "evict_first": true,
+     "trace": false,
+     "world": 16,
+     "spread": true,
+     "route": true,
+     "otag": true,
+     "msa": true,
+     "vllm_kv": true
+    },
+    "device_compiler": "cake=d6054ce9a289aacf054096d8cf0082fcfa3d0086;nvrtc=13.4;python=3.13.7;options=",
+    "device_sha256": "533044ff92274baa01f9c05d5085ed996fe56aee31d792bfcf737f873d25df0e"
+   },
+   "launch": {
+    "block": [
+     288,
+     1,
+     1
+    ],
+    "cluster_dimensions": [
+     16,
+     1,
+     1
+    ],
+    "cooperative": false,
+    "function_attributes": [
+     [
+      "non_portable_cluster_size_allowed",
+      1
+     ]
+    ],
+    "kernel_symbol": "kernel_mm3c_katt_b",
+    "parameters": [
+     {
+      "kind": "pointer",
+      "name": "KV",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "KvTable",
+      "type": "int32"
+     },
+     {
+      "kind": "tensor_map",
+      "name": "W",
+      "type": "CUtensorMap"
+     },
+     {
+      "kind": "pointer",
+      "name": "Lists",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Scores",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Q",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "Control",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "S",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "Arrivals",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Sel",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "O",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "O32",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Y",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "Trace",
+      "type": "uint64"
+     },
+     {
+      "kind": "scalar",
+      "name": "pages",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "scale_log2",
+      "type": "float32"
+     },
+     {
+      "kind": "scalar",
+      "name": "rank",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "publish_buffer",
+      "type": "int32"
+     },
+     {
+      "kind": "param_array",
+      "name": "peers",
+      "type": "uint64"
+     },
+     {
+      "kind": "pointer",
+      "name": "Residual",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "RouteFold",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "RouteGate",
+      "type": "float32"
+     },
+     {
+      "kind": "param_array",
+      "name": "route_peers",
+      "type": "uint64"
+     },
+     {
+      "kind": "pointer",
+      "name": "Epoch",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "ordinal",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "OWords",
+      "type": "uint64"
+     }
+    ],
+    "shared_memory_bytes": 144896,
+    "toolchain": {
+     "cake_revision": "d6054ce9a289aacf054096d8cf0082fcfa3d0086",
+     "compile_options": [],
+     "nvrtc": "13.4",
+     "python": "3.13.7"
+    },
+    "use_pdl": true
+   }
+  },
+  "attention/back_vllm_kv": {
+   "file": "attention/back_vllm_kv.cu",
+   "compiler": "cake",
+   "defines": [],
+   "source_sha256": "95908fc38b64afaa9494d38c826b185f7553ca4ffd60ab234955760f77318168",
+   "mullm_source_sha256": "95908fc38b64afaa9494d38c826b185f7553ca4ffd60ab234955760f77318168",
+   "entries": [
+    "mm3c.katt_b_publish"
+   ],
+   "kernel_symbols": [
+    "kernel_mm3c_katt_b"
+   ],
+   "verification": "GPU (one GB300): bit-identical to \u03bcLLM's served E4M3 MSA build on the same inputs under shuffled block tables (\u03bcLLM's paged parity tests); this file's generated source is the tested build's (the same SHA-256).",
+   "cpu_rebuild": "NVRTC 13.4 with nvrtc.py's options (CPU) is byte-identical to mullm_build.device_sha256",
+   "mullm_family": "att_back",
+   "nvcc_options": [],
+   "mullm_build": {
+    "commit": "7e621a14933219fafdfb285e8b6277b133a375e9",
+    "module": "kernels/cake/katt_b/authoring/weave.py",
+    "factory": "build_katt_b",
+    "arguments": {
+     "arch": "sm_103a",
+     "heads": 4,
+     "rows": 4,
+     "max_pages": 8224,
+     "evict_first": true,
+     "trace": false,
+     "world": 16,
+     "spread": true,
+     "msa": true,
+     "vllm_kv": true
+    },
+    "device_compiler": "cake=d6054ce9a289aacf054096d8cf0082fcfa3d0086;nvrtc=13.4;python=3.13.7;options=",
+    "device_sha256": "26aef6e62000b9d6f23871ca0d195bdab86dcd8c6a40bb9dde754383c33cb8b0"
+   },
+   "launch": {
+    "block": [
+     288,
+     1,
+     1
+    ],
+    "cluster_dimensions": [
+     16,
+     1,
+     1
+    ],
+    "cooperative": false,
+    "function_attributes": [
+     [
+      "non_portable_cluster_size_allowed",
+      1
+     ]
+    ],
+    "kernel_symbol": "kernel_mm3c_katt_b",
+    "parameters": [
+     {
+      "kind": "pointer",
+      "name": "KV",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "KvTable",
+      "type": "int32"
+     },
+     {
+      "kind": "tensor_map",
+      "name": "W",
+      "type": "CUtensorMap"
+     },
+     {
+      "kind": "pointer",
+      "name": "Lists",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Scores",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Q",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "Control",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "S",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "Arrivals",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Sel",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "O",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "O32",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Y",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "Trace",
+      "type": "uint64"
+     },
+     {
+      "kind": "scalar",
+      "name": "pages",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "scale_log2",
+      "type": "float32"
+     },
+     {
+      "kind": "scalar",
+      "name": "rank",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "publish_buffer",
+      "type": "int32"
+     },
+     {
+      "kind": "param_array",
+      "name": "peers",
+      "type": "uint64"
+     }
+    ],
+    "shared_memory_bytes": 136576,
+    "toolchain": {
+     "cake_revision": "d6054ce9a289aacf054096d8cf0082fcfa3d0086",
+     "compile_options": [],
+     "nvrtc": "13.4",
+     "python": "3.13.7"
+    },
+    "use_pdl": true
+   }
+  },
+  "attention/front_msa_vllm_ik": {
+   "file": "attention/front_msa_vllm_ik.cu",
+   "compiler": "cake",
+   "defines": [],
+   "source_sha256": "1c81b80b8b0e41ff9abc43a425b4bc90f8225851bdc4ad07a9409f6816efc132",
+   "mullm_source_sha256": "1c81b80b8b0e41ff9abc43a425b4bc90f8225851bdc4ad07a9409f6816efc132",
+   "entries": [
+    "mm3c.att_front_s3a_msa_vllm_ik"
+   ],
+   "kernel_symbols": [
+    "kernel_mm3c_att_front"
+   ],
+   "verification": "GPU (one GB300): bit-identical to \u03bcLLM's served E4M3 MSA build on the same inputs under shuffled block tables (\u03bcLLM's paged parity tests); this file's generated source is the tested build's (the same SHA-256).",
+   "requires": "NVRTC or NVCC 13.4 or newer: the index-K scan converts NVFP4 with PTX mul.rn.satfinite.e4m3x4.e2m1x4.e4m3x4 (SASS QMUL4), which older toolkits reject; \u03bcLLM compiled this build with NVCC 13.4 (launch.toolchain.nvcc)",
+   "cpu_rebuild": "NVRTC 13.4 with nvrtc.py's options (CPU) has the same SASS as mullm_build's NVCC 13.4 cubin (ELF bytes differ); NVRTC 13.1 rejects it",
+   "mullm_family": "att_front",
+   "nvcc_options": [],
+   "mullm_build": {
+    "commit": "7e621a14933219fafdfb285e8b6277b133a375e9",
+    "module": "kernels/cake/katt_f/authoring/att_front.py",
+    "factory": "build",
+    "arguments": {
+     "arch": "sm_103a",
+     "rows": 4,
+     "max_pages": 8224,
+     "trace": false,
+     "prewait": false,
+     "h_scans": false,
+     "tagged": true,
+     "units": true,
+     "prewait_pages": 9,
+     "msa": true,
+     "vllm_kv": true,
+     "vllm_ik": true
+    },
+    "device_compiler": "cake=d6054ce9a289aacf054096d8cf0082fcfa3d0086;nvrtc=13.4;python=3.13.7;options=;nvcc=Build cuda_13.4.r13.4/compiler.38855100_0",
+    "device_sha256": "df9b9e6c32bd7ba330812a2a40f8ab88ab37f4b5fa386c455e9d4a823b153202"
+   },
+   "launch": {
+    "block": [
+     512,
+     1,
+     1
+    ],
+    "cluster_dimensions": [
+     16,
+     1,
+     1
+    ],
+    "cooperative": false,
+    "function_attributes": [
+     [
+      "non_portable_cluster_size_allowed",
+      1
+     ]
+    ],
+    "kernel_symbol": "kernel_mm3c_att_front",
+    "parameters": [
+     {
+      "kind": "pointer",
+      "name": "IndexK",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "IkTable",
+      "type": "int32"
+     },
+     {
+      "kind": "tensor_map",
+      "name": "W",
+      "type": "CUtensorMap"
+     },
+     {
+      "kind": "tensor_map",
+      "name": "S",
+      "type": "CUtensorMap"
+     },
+     {
+      "kind": "pointer",
+      "name": "Iq",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Qkv",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Normed",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Control",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Rope",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Gamma",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Kv",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "KvTable",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "IndexKW",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "Flags",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Scores",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Lists",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Q",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Trace",
+      "type": "uint64"
+     },
+     {
+      "kind": "scalar",
+      "name": "pages",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "head",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "modulus",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "residue",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "rows",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "limit",
+      "type": "int32"
+     }
+    ],
+    "shared_memory_bytes": 231168,
+    "toolchain": {
+     "cake_revision": "d6054ce9a289aacf054096d8cf0082fcfa3d0086",
+     "compile_options": [],
+     "nvcc": "Build cuda_13.4.r13.4/compiler.38855100_0",
+     "nvrtc": "13.4",
+     "python": "3.13.7"
+    },
+    "use_pdl": true
+   }
+  },
+  "comm/receive": {
+   "file": "comm/receive.cu",
+   "compiler": "cake",
+   "defines": [],
+   "source_sha256": "bc637be0480aa5c25233ef9c13148a51a7b34e220606fcdd13546691f15a3480",
+   "mullm_source_sha256": "bc637be0480aa5c25233ef9c13148a51a7b34e220606fcdd13546691f15a3480",
+   "entries": [
+    "mm3c.kcomm_receive"
+   ],
+   "kernel_symbols": [
+    "kernel_mm3c_kcomm_receive"
+   ],
+   "ranks": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+   ],
+   "launches_per_rank_graphs": 96,
+   "served_device_sha256": "02cee304124d8d6ccb301234e1aeab05e0b7aaa6e90ba21ce6e521b84867c636",
+   "verification": "cake_exact",
+   "mullm_build_id": "ffec4627cdb3",
+   "mullm_family": "kcomm",
+   "nvcc_options": [],
+   "mullm_artifact": {
+    "architecture": "sm_103a",
+    "device_compiler": "cake=d6054ce9a289aacf054096d8cf0082fcfa3d0086;nvrtc=13.4;python=3.13.7;options=--fmad=false",
+    "device_compiler_options": [],
+    "device_sha256": "02cee304124d8d6ccb301234e1aeab05e0b7aaa6e90ba21ce6e521b84867c636",
+    "entries": [
+     {
+      "initialization_attributes": {},
+      "kernel_symbol": "kernel_mm3c_kcomm_receive",
+      "name": "mm3c.kcomm_receive",
+      "prepare_function": "prepare_mm3c_kcomm_receive"
+     },
+     {
+      "initialization_attributes": {},
+      "kernel_symbol": "kernel_mm3c_kcomm_receive",
+      "name": "mm3c.kcomm_receive_local16",
+      "prepare_function": "prepare_mm3c_kcomm_receive_local"
+     }
+    ],
+    "host_compiler": "tvm-ffi:0.1.11:CXX=c++:executable=/usr/bin/aarch64-linux-gnu-g++-13:version=c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0 Copyright (C) 2023 Free Software Foundation, Inc. This is free software; see the source for copying conditions. There is NO warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.:file-prefix-map",
+    "host_sha256": "530c4f9e5db949d11cc852968584383269ddc5737a381d69a0db5e5025387d59",
+    "schema": 4,
+    "source_id": "ffec4627cdb3737f6bc3a94c4adfef6f5c3c69c9c562bf42c47c829d92290ec6"
+   },
+   "launch": {
+    "block": [
+     96,
+     1,
+     1
+    ],
+    "cluster_dimensions": [
+     8,
+     1,
+     1
+    ],
+    "cooperative": false,
+    "function_attributes": [],
+    "kernel_symbol": "kernel_mm3c_kcomm_receive",
+    "parameters": [
+     {
+      "kind": "pointer",
+      "name": "Residual",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Gamma",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "ResidualOut",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Normed",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Sum",
+      "type": "float32"
+     },
+     {
+      "kind": "scalar",
+      "name": "local",
+      "type": "uint64"
+     },
+     {
+      "kind": "scalar",
+      "name": "buffer",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "tap",
+      "type": "int32"
+     }
+    ],
+    "shared_memory_bytes": 1152,
+    "toolchain": {
+     "cake_revision": "d6054ce9a289aacf054096d8cf0082fcfa3d0086",
+     "compile_options": [
+      "--fmad=false"
+     ],
+     "nvrtc": "13.4",
+     "python": "3.13.7"
+    },
+    "use_pdl": true
+   }
+  },
+  "comm/receive_route": {
+   "file": "comm/receive_route.cu",
+   "compiler": "cake",
+   "defines": [],
+   "source_sha256": "0ac2a0f1bd53978327088265228227560d1b24a3ed9d08481a2d705ea014c5c7",
+   "mullm_source_sha256": "0ac2a0f1bd53978327088265228227560d1b24a3ed9d08481a2d705ea014c5c7",
+   "entries": [
+    "mm3c.kcomm_receive_route_q_row"
+   ],
+   "kernel_symbols": [
+    "kernel_mm3c_kcomm_receive_route_q_row"
+   ],
+   "ranks": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+   ],
+   "launches_per_rank_graphs": 1824,
+   "served_device_sha256": "5281a4abef505405b7bbefe2347c31dc755e7046a4f8c2b89d9cffe367728027",
+   "verification": "cake_exact",
+   "mullm_build_id": "6c5a519566ba",
+   "mullm_family": "kcomm",
+   "nvcc_options": [],
+   "mullm_artifact": {
+    "architecture": "sm_103a",
+    "device_compiler": "cake=d6054ce9a289aacf054096d8cf0082fcfa3d0086;nvrtc=13.4;python=3.13.7;options=--fmad=false",
+    "device_compiler_options": [],
+    "device_sha256": "5281a4abef505405b7bbefe2347c31dc755e7046a4f8c2b89d9cffe367728027",
+    "entries": [
+     {
+      "initialization_attributes": {},
+      "kernel_symbol": "kernel_mm3c_kcomm_receive_route_q_row",
+      "name": "mm3c.kcomm_receive_route_q_row",
+      "prepare_function": "prepare_mm3c_kcomm_receive_route_q_row"
+     },
+     {
+      "initialization_attributes": {},
+      "kernel_symbol": "kernel_mm3c_kcomm_receive_route_q_row",
+      "name": "mm3c.kcomm_receive_route_q_row_local16",
+      "prepare_function": "prepare_mm3c_kcomm_receive_route_q_row_local"
+     }
+    ],
+    "host_compiler": "tvm-ffi:0.1.11:CXX=c++:executable=/usr/bin/aarch64-linux-gnu-g++-13:version=c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0 Copyright (C) 2023 Free Software Foundation, Inc. This is free software; see the source for copying conditions. There is NO warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.:file-prefix-map",
+    "host_sha256": "045b8564a129e339efb8bed2915fcebdc1ca04c620290ec0381007e9d15f55c1",
+    "schema": 4,
+    "source_id": "6c5a519566ba62aca82b0c53a0127724018a8ce0e33c319e572cb2c065544b81"
+   },
+   "launch": {
+    "block": [
+     128,
+     1,
+     1
+    ],
+    "cluster_dimensions": [
+     8,
+     1,
+     1
+    ],
+    "cooperative": false,
+    "function_attributes": [],
+    "kernel_symbol": "kernel_mm3c_kcomm_receive_route_q_row",
+    "parameters": [
+     {
+      "kind": "pointer",
+      "name": "Residual",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Gamma",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Bias",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "ResidualOut",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Normed",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Sum",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Ids",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Weights",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "XqWords",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "XqBytes",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "XqScale",
+      "type": "float32"
+     },
+     {
+      "kind": "scalar",
+      "name": "local",
+      "type": "uint64"
+     },
+     {
+      "kind": "scalar",
+      "name": "route_local",
+      "type": "uint64"
+     },
+     {
+      "kind": "scalar",
+      "name": "buffer",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "tap",
+      "type": "int32"
+     }
+    ],
+    "shared_memory_bytes": 1280,
+    "toolchain": {
+     "cake_revision": "d6054ce9a289aacf054096d8cf0082fcfa3d0086",
+     "compile_options": [
+      "--fmad=false"
+     ],
+     "nvrtc": "13.4",
+     "python": "3.13.7"
+    },
+    "use_pdl": true
+   }
+  },
+  "control/cycle_control": {
+   "file": "control/cycle_control.cu",
+   "compiler": "hand-written",
+   "defines": [
+    "#define MM3_ROWS 4",
+    "#define MM3_CW_COMMITTED_LEN 0",
+    "#define MM3_CW_NEXT_TOKEN 1",
+    "#define MM3_CW_ACCEPTED_DRAFTS 2",
+    "#define MM3_CW_CYCLE 3",
+    "#define MM3_CW_FORCED_END 4",
+    "#define MM3_CW_DONE 5",
+    "#define MM3_CW_VERIFY_BASE 6",
+    "#define MM3_SW_TEMPERATURE_BITS 0",
+    "#define MM3_SW_TOP_P_BITS 1",
+    "#define MM3_SW_SEED_LO 2",
+    "#define MM3_SW_SEED_HI 3",
+    "#define MM3_SW_MODE 4",
+    "#define MM3_SW_TOP_K 5",
+    "#define MM3_CNT_CYCLES 0",
+    "#define MM3_CNT_ACCEPTED 1",
+    "#define MM3_CNT_HIST 2",
+    "#define MM3_CNT_FORCED 6",
+    "#define MM3_CNT_FALLBACK_ROWS 7",
+    "#define MM3_CNT_EMPTY_RESIDUAL 8",
+    "#define MM3_RS_ARGMAX 0",
+    "#define MM3_RS_WINNER_FULL 1",
+    "#define MM3_RS_WINNER_EXCL 2",
+    "#define MM3_RS_P_DRAFT 3",
+    "#define MM3_RS_KEPT_COUNT 4",
+    "#define MM3_RS_FLAGS 5",
+    "#define MM3_RF_FALLBACK 1",
+    "#define MM3_RF_EMPTY_RESIDUAL 2",
+    "#define MM3_RF_UNSUPPORTED 4",
+    "#define MM3_MODE_REAL 0",
+    "#define MM3_MODE_SYNTHETIC 1",
+    "#define MM3_CONTROL_WORDS 16",
+    "#define MM3_SAMPLING_WORDS 8",
+    "#define MM3_COUNTER_WORDS 16",
+    "#define MM3_ROWSTAT_WORDS 8",
+    "#define MM3_POSITION_WORDS 16",
+    "#define MM3_DRAFT_PASSES 3"
+   ],
+   "source_sha256": "406dd57929e64f891b1fa1336d1ade91c374d6320c2bc0b36ec4a31422dcf2b7",
+   "mullm_source_sha256": "40a16742ef2a3dc8acf9f32cfb5b48729cc2c998f96ff8f663401a6e4c9716b3",
+   "entries": [
+    "mm3.cycle_commit",
+    "mm3.draft_tail"
+   ],
+   "kernel_symbols": [
+    "mm3_cycle_commit",
+    "mm3_draft_tail"
+   ],
+   "ranks": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+   ],
+   "launches_per_rank_graphs": 80,
+   "served_device_sha256": "50619d7b9f4a1b14300b1128cf8d2c4501fb0e36ff51406b3b1e22796f490706",
+   "verification": "hand_sass",
+   "mullm_build_id": "639abc573abd",
+   "mullm_family": "cycle_control",
+   "nvcc_options": [
+    "-lineinfo",
+    "-std=c++17"
+   ],
+   "mullm_artifact": {
+    "architecture": "sm_103a",
+    "device_compiler": "nvcc:/usr/local/cuda-13.4/bin/nvcc:nvcc: NVIDIA (R) Cuda compiler driver Copyright (c) 2005-2026 NVIDIA Corporation Built on Tue_Sep_01_08:47:20_PDT_2026 Cuda compilation tools, release 13.4, V13.4.92 Build cuda_13.4.r13.4/compiler.38855100_0",
+    "device_compiler_options": [
+     "-lineinfo",
+     "-std=c++17"
+    ],
+    "device_sha256": "50619d7b9f4a1b14300b1128cf8d2c4501fb0e36ff51406b3b1e22796f490706",
+    "entries": [
+     {
+      "initialization_attributes": {},
+      "kernel_symbol": "mm3_cycle_commit",
+      "name": "mm3.cycle_commit",
+      "prepare_function": "prepare_mm3_cycle_commit"
+     },
+     {
+      "initialization_attributes": {},
+      "kernel_symbol": "mm3_draft_tail",
+      "name": "mm3.draft_tail",
+      "prepare_function": "prepare_mm3_draft_tail"
+     }
+    ],
+    "host_compiler": "tvm-ffi:0.1.11:CXX=c++:executable=/usr/bin/aarch64-linux-gnu-g++-13:version=c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0 Copyright (C) 2023 Free Software Foundation, Inc. This is free software; see the source for copying conditions. There is NO warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.:file-prefix-map",
+    "host_sha256": "1a587f83e3cb5161a0a18fc24994ee530ef540a79cf3aa33a4b64495c0e26c2d",
+    "schema": 4,
+    "source_id": "639abc573abd60de25a9c5881ce2ffaa6f69363e548342092fb9943c347ed1fc"
+   }
+  },
+  "gemv/mxfp8_gemv_n1536_k6144": {
+   "file": "gemv/mxfp8_gemv.cu",
+   "compiler": "hand-written",
+   "defines": [
+    "#define MM3_N 1536",
+    "#define MM3_K 6144",
+    "#define MM3_ROWS 4",
+    "#define MM3_SPLIT 6",
+    "#define MM3_CHUNKS 4",
+    "#define MM3_WARPS 4",
+    "#define MM3_MIN_BLOCKS 8",
+    "#define MM3_SHARED_BYTES 25192",
+    "#define MM3_EVICT_FIRST 1",
+    "#define MM3_TRACE 0"
+   ],
+   "source_sha256": "f7e36e8c9cc012a8e71c8a0ce4223b0819388acb3e72fab6b380f02075910977",
+   "mullm_source_sha256": "e7ae5d6eb5ab75064a5084391f04b3087722463de9a9bf7ff1f559c4f89f45ff",
+   "entries": [
+    "mm3.mxfp8_gemv.staged"
+   ],
+   "kernel_symbols": [
+    "mm3_mxfp8_gemv"
+   ],
+   "ranks": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+   ],
+   "launches_per_rank_graphs": 336,
+   "served_device_sha256": "89a645c586b97d31f141de6745f698666afa561a3aa1802a4fa10e2a9e8f08ff",
+   "verification": "hand_sass",
+   "mullm_build_id": "98c783e50745",
+   "mullm_family": "mxfp8_gemv",
+   "nvcc_options": [
+    "-lineinfo",
+    "-std=c++17"
+   ],
+   "mullm_artifact": {
+    "architecture": "sm_103a",
+    "device_compiler": "nvcc:/usr/local/cuda-13.4/bin/nvcc:nvcc: NVIDIA (R) Cuda compiler driver Copyright (c) 2005-2026 NVIDIA Corporation Built on Tue_Sep_01_08:47:20_PDT_2026 Cuda compilation tools, release 13.4, V13.4.92 Build cuda_13.4.r13.4/compiler.38855100_0",
+    "device_compiler_options": [
+     "-lineinfo",
+     "-std=c++17"
+    ],
+    "device_sha256": "89a645c586b97d31f141de6745f698666afa561a3aa1802a4fa10e2a9e8f08ff",
+    "entries": [
+     {
+      "initialization_attributes": {
+       "cudaFuncAttributeMaxDynamicSharedMemorySize": 25192
+      },
+      "kernel_symbol": "mm3_mxfp8_gemv",
+      "name": "mm3.mxfp8_gemv",
+      "prepare_function": "prepare_mm3_mxfp8_gemv"
+     },
+     {
+      "initialization_attributes": {
+       "cudaFuncAttributeMaxDynamicSharedMemorySize": 25192
+      },
+      "kernel_symbol": "mm3_mxfp8_gemv",
+      "name": "mm3.mxfp8_gemv.staged",
+      "prepare_function": "prepare_mm3_mxfp8_gemv_staged"
+     },
+     {
+      "initialization_attributes": {},
+      "kernel_symbol": "mm3_mxfp8_quantize",
+      "name": "mm3.mxfp8_quantize",
+      "prepare_function": "prepare_mm3_mxfp8_quantize"
+     }
+    ],
+    "host_compiler": "tvm-ffi:0.1.11:CXX=c++:executable=/usr/bin/aarch64-linux-gnu-g++-13:version=c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0 Copyright (C) 2023 Free Software Foundation, Inc. This is free software; see the source for copying conditions. There is NO warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.:file-prefix-map",
+    "host_sha256": "70ac80620818ae9a6b8f67cee9d31a0ae82256670a177ae35e8c3eaa68aa4aa8",
+    "schema": 4,
+    "source_id": "98c783e50745de30a2bee76e6db8ffbd4a1c065270c61ed2080c547e1b08c2c1"
+   }
+  },
+  "gemv/mxfp8_gemv_n6144_k768": {
+   "file": "gemv/mxfp8_gemv.cu",
+   "compiler": "hand-written",
+   "defines": [
+    "#define MM3_N 6144",
+    "#define MM3_K 768",
+    "#define MM3_ROWS 4",
+    "#define MM3_SPLIT 1",
+    "#define MM3_CHUNKS 3",
+    "#define MM3_WARPS 4",
+    "#define MM3_MIN_BLOCKS 8",
+    "#define MM3_SHARED_BYTES 18272",
+    "#define MM3_EVICT_FIRST 1",
+    "#define MM3_TRACE 0"
+   ],
+   "source_sha256": "3a32b97a21f2f15493b6c2d234c8fac86b27e7607642e8d195d73074123eb0ed",
+   "mullm_source_sha256": "9acf9680efdbe1c2e755f8fda503625e77ab9813c70f2b26218486d10d06d99d",
+   "entries": [
+    "mm3.mxfp8_gemv.staged"
+   ],
+   "kernel_symbols": [
+    "mm3_mxfp8_gemv"
+   ],
+   "ranks": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+   ],
+   "launches_per_rank_graphs": 336,
+   "served_device_sha256": "58fee6b7fdd89db048008f48d233e649b78410cda7f12a74769c230f60d0b2a9",
+   "verification": "hand_sass",
+   "mullm_build_id": "e777ff239361",
+   "mullm_family": "mxfp8_gemv",
+   "nvcc_options": [
+    "-lineinfo",
+    "-std=c++17"
+   ],
+   "mullm_artifact": {
+    "architecture": "sm_103a",
+    "device_compiler": "nvcc:/usr/local/cuda-13.4/bin/nvcc:nvcc: NVIDIA (R) Cuda compiler driver Copyright (c) 2005-2026 NVIDIA Corporation Built on Tue_Sep_01_08:47:20_PDT_2026 Cuda compilation tools, release 13.4, V13.4.92 Build cuda_13.4.r13.4/compiler.38855100_0",
+    "device_compiler_options": [
+     "-lineinfo",
+     "-std=c++17"
+    ],
+    "device_sha256": "58fee6b7fdd89db048008f48d233e649b78410cda7f12a74769c230f60d0b2a9",
+    "entries": [
+     {
+      "initialization_attributes": {
+       "cudaFuncAttributeMaxDynamicSharedMemorySize": 18272
+      },
+      "kernel_symbol": "mm3_mxfp8_gemv",
+      "name": "mm3.mxfp8_gemv",
+      "prepare_function": "prepare_mm3_mxfp8_gemv"
+     },
+     {
+      "initialization_attributes": {
+       "cudaFuncAttributeMaxDynamicSharedMemorySize": 18272
+      },
+      "kernel_symbol": "mm3_mxfp8_gemv",
+      "name": "mm3.mxfp8_gemv.staged",
+      "prepare_function": "prepare_mm3_mxfp8_gemv_staged"
+     },
+     {
+      "initialization_attributes": {},
+      "kernel_symbol": "mm3_mxfp8_quantize",
+      "name": "mm3.mxfp8_quantize",
+      "prepare_function": "prepare_mm3_mxfp8_quantize"
+     }
+    ],
+    "host_compiler": "tvm-ffi:0.1.11:CXX=c++:executable=/usr/bin/aarch64-linux-gnu-g++-13:version=c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0 Copyright (C) 2023 Free Software Foundation, Inc. This is free software; see the source for copying conditions. There is NO warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.:file-prefix-map",
+    "host_sha256": "502c6a44c7506be7c281f41c41b0d08f65ad963bfc79ba65738de999a2e7f2af",
+    "schema": 4,
+    "source_id": "e777ff239361134ecbdff74e23d7c04bd5b321e97bc61ab33198eba7bed9c3fa"
+   }
+  },
+  "lm_head/lm_head": {
+   "file": "lm_head/lm_head.cu",
+   "compiler": "hand-written",
+   "defines": [
+    "#define MM3_HIDDEN 6144",
+    "#define MM3_VOCAB_VALID 12504",
+    "#define MM3_VOCAB_PADDED 12512",
+    "#define MM3_ROWS 4",
+    "#define MM3_WORLD 16",
+    "#define MM3_KEY_ROUNDING fp32"
+   ],
+   "source_sha256": "cdf6bc7e9786791d65aa58886fc73af2de7a257cac37de54ee2f2c034b68493b",
+   "mullm_source_sha256": "b4bfb5059fcecaf9ae83f46fa214083a84c52f8d94ae993d37e34b7dbb44fbba",
+   "entries": [
+    "mm3.lm_head_logits"
+   ],
+   "kernel_symbols": [
+    "mm3_lm_head_logits"
+   ],
+   "ranks": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+   ],
+   "launches_per_rank_graphs": 80,
+   "served_device_sha256": "20d0eed76e3ba920e3f1582301751b32cef6999a0317c38466989623d1477b9c",
+   "verification": "hand_sass",
+   "mullm_build_id": "4a7c0d52a1d0",
+   "mullm_family": "lm_head",
+   "nvcc_options": [
+    "-lineinfo",
+    "-std=c++17"
+   ],
+   "mullm_artifact": {
+    "architecture": "sm_103a",
+    "device_compiler": "nvcc:/usr/local/cuda-13.4/bin/nvcc:nvcc: NVIDIA (R) Cuda compiler driver Copyright (c) 2005-2026 NVIDIA Corporation Built on Tue_Sep_01_08:47:20_PDT_2026 Cuda compilation tools, release 13.4, V13.4.92 Build cuda_13.4.r13.4/compiler.38855100_0",
+    "device_compiler_options": [
+     "-lineinfo",
+     "-std=c++17"
+    ],
+    "device_sha256": "20d0eed76e3ba920e3f1582301751b32cef6999a0317c38466989623d1477b9c",
+    "entries": [
+     {
+      "initialization_attributes": {
+       "cudaFuncAttributeMaxDynamicSharedMemorySize": 231424
+      },
+      "kernel_symbol": "mm3_lm_head_argmax",
+      "name": "mm3.lm_head_argmax",
+      "prepare_function": "prepare_mm3_lm_head_argmax"
+     },
+     {
+      "initialization_attributes": {
+       "cudaFuncAttributeMaxDynamicSharedMemorySize": 231424
+      },
+      "kernel_symbol": "mm3_lm_head_argmax",
+      "name": "mm3.lm_head_argmax_local16",
+      "prepare_function": "prepare_mm3_lm_head_argmax_local"
+     },
+     {
+      "initialization_attributes": {
+       "cudaFuncAttributeMaxDynamicSharedMemorySize": 231424
+      },
+      "kernel_symbol": "mm3_lm_head_logits",
+      "name": "mm3.lm_head_logits",
+      "prepare_function": "prepare_mm3_lm_head_logits"
+     }
+    ],
+    "host_compiler": "tvm-ffi:0.1.11:CXX=c++:executable=/usr/bin/aarch64-linux-gnu-g++-13:version=c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0 Copyright (C) 2023 Free Software Foundation, Inc. This is free software; see the source for copying conditions. There is NO warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.:file-prefix-map",
+    "host_sha256": "caa486c8632811068dea446435946e57a59cec995365e60b6304128eaeb06fcf",
+    "schema": 4,
+    "source_id": "4a7c0d52a1d02f3e8101d3ece31cb5a54dc59b054c96dc63d78148f2d48829b9"
+   }
+  },
+  "mlp/swiglu_oai": {
+   "file": "mlp/swiglu_oai.cu",
+   "compiler": "hand-written",
+   "defines": [
+    "#define MM3_WIDTH 768",
+    "#define MM3_ROWS 4"
+   ],
+   "source_sha256": "3c498a006b85e3521b6b2d14e7df201546ceae7cb0788de5c3b73cfda2e77b86",
+   "mullm_source_sha256": "3c498a006b85e3521b6b2d14e7df201546ceae7cb0788de5c3b73cfda2e77b86",
+   "entries": [
+    "mm3.swiglu_oai"
+   ],
+   "kernel_symbols": [
+    "mm3_swiglu_oai"
+   ],
+   "ranks": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+   ],
+   "launches_per_rank_graphs": 336,
+   "served_device_sha256": "706ce8fe1d7b651d733975a53d66911ae08534d33fbc0db03eff04123c0fdd3f",
+   "verification": "hand_sass",
+   "mullm_build_id": "19b83d65ede9",
+   "mullm_family": "swiglu_oai",
+   "nvcc_options": [
+    "-lineinfo",
+    "-std=c++17"
+   ],
+   "mullm_artifact": {
+    "architecture": "sm_103a",
+    "device_compiler": "nvcc:/usr/local/cuda-13.4/bin/nvcc:nvcc: NVIDIA (R) Cuda compiler driver Copyright (c) 2005-2026 NVIDIA Corporation Built on Tue_Sep_01_08:47:20_PDT_2026 Cuda compilation tools, release 13.4, V13.4.92 Build cuda_13.4.r13.4/compiler.38855100_0",
+    "device_compiler_options": [
+     "-lineinfo",
+     "-std=c++17"
+    ],
+    "device_sha256": "706ce8fe1d7b651d733975a53d66911ae08534d33fbc0db03eff04123c0fdd3f",
+    "entries": [
+     {
+      "initialization_attributes": {},
+      "kernel_symbol": "mm3_swiglu_oai",
+      "name": "mm3.swiglu_oai",
+      "prepare_function": "prepare_mm3_swiglu_oai"
+     }
+    ],
+    "host_compiler": "tvm-ffi:0.1.11:CXX=c++:executable=/usr/bin/aarch64-linux-gnu-g++-13:version=c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0 Copyright (C) 2023 Free Software Foundation, Inc. This is free software; see the source for copying conditions. There is NO warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.:file-prefix-map",
+    "host_sha256": "13115ec6d7964f32a4778d5fb55225cbcf0b49010e392a07d30183ac14cc8a0e",
+    "schema": 4,
+    "source_id": "19b83d65ede920bd56048b1bb9e6f272f8b5bc3d8fa2e620ea1afdf7e0a019f8"
+   }
+  },
+  "moe/experts": {
+   "file": "moe/experts.cu",
+   "compiler": "cake",
+   "defines": [],
+   "source_sha256": "aabcc5727d490ac9f1c2bfbed32e2e9a8e0dc020b618b16c50caa55e0771a396",
+   "mullm_source_sha256": "aabcc5727d490ac9f1c2bfbed32e2e9a8e0dc020b618b16c50caa55e0771a396",
+   "entries": [
+    "mm3c.moe_ffn_q_row"
+   ],
+   "kernel_symbols": [
+    "kernel_mm3_moe_ffn_q_row"
+   ],
+   "ranks": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+   ],
+   "launches_per_rank_graphs": 1824,
+   "served_device_sha256": "e68131ee44d5ab2a0d2e4b6a7dcfdfe08738dcc34619f88229935ccffb0d4fcf",
+   "verification": "cake_exact",
+   "mullm_build_id": "fe837edb9450",
+   "mullm_family": "moe_experts",
+   "nvcc_options": [],
+   "mullm_artifact": {
+    "architecture": "sm_103a",
+    "device_compiler": "cake=d6054ce9a289aacf054096d8cf0082fcfa3d0086;nvrtc=13.4;python=3.13.7;options=",
+    "device_compiler_options": [],
+    "device_sha256": "e68131ee44d5ab2a0d2e4b6a7dcfdfe08738dcc34619f88229935ccffb0d4fcf",
+    "entries": [
+     {
+      "initialization_attributes": {
+       "cudaFuncAttributeMaxDynamicSharedMemorySize": 209920,
+       "cudaFuncAttributeNonPortableClusterSizeAllowed": 1
+      },
+      "kernel_symbol": "kernel_mm3_moe_ffn_q_row",
+      "name": "mm3c.moe_ffn_q_row",
+      "prepare_function": "prepare_mm3c_moe_ffn_q_row"
+     }
+    ],
+    "host_compiler": "tvm-ffi:0.1.11:CXX=c++:executable=/usr/bin/aarch64-linux-gnu-g++-13:version=c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0 Copyright (C) 2023 Free Software Foundation, Inc. This is free software; see the source for copying conditions. There is NO warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.:file-prefix-map",
+    "host_sha256": "a5062bdf0d83f2eef25d65604eb9c9f8cba503e82e835bbb71d72f07cc374412",
+    "schema": 4,
+    "source_id": "fe837edb9450be660ce60eaf1ad6d605d1b2caf1f79cc5b06e662705ed7d03e2"
+   },
+   "launch": {
+    "block": [
+     192,
+     1,
+     1
+    ],
+    "cluster_dimensions": [
+     9,
+     1,
+     1
+    ],
+    "cooperative": false,
+    "function_attributes": [
+     [
+      "non_portable_cluster_size_allowed",
+      1
+     ]
+    ],
+    "kernel_symbol": "kernel_mm3_moe_ffn_q_row",
+    "parameters": [
+     {
+      "kind": "pointer",
+      "name": "Xn",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "Ids",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "UpPages",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "DownPages",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "Gs13",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Gs2",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Y",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "Trace",
+      "type": "uint64"
+     },
+     {
+      "kind": "pointer",
+      "name": "SharedUp",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "SharedDown",
+      "type": "uint8"
+     },
+     {
+      "kind": "pointer",
+      "name": "Shared",
+      "type": "bfloat16"
+     },
+     {
+      "kind": "pointer",
+      "name": "XqScale",
+      "type": "float32"
+     },
+     {
+      "kind": "scalar",
+      "name": "a13",
+      "type": "float32"
+     },
+     {
+      "kind": "scalar",
+      "name": "a2",
+      "type": "float32"
+     },
+     {
+      "kind": "scalar",
+      "name": "g13",
+      "type": "float32"
+     },
+     {
+      "kind": "scalar",
+      "name": "g2",
+      "type": "float32"
+     }
+    ],
+    "shared_memory_bytes": 209920,
+    "toolchain": {
+     "cake_revision": "d6054ce9a289aacf054096d8cf0082fcfa3d0086",
+     "compile_options": [],
+     "nvrtc": "13.4",
+     "python": "3.13.7"
+    },
+    "use_pdl": true
+   }
+  },
+  "sampler/token_sampler": {
+   "file": "sampler/token_sampler.cu",
+   "compiler": "cake",
+   "defines": [],
+   "source_sha256": "4ec4124ad65441793eaf0f84deb39b25a4b70bd1441de86c1f18221d86b3e82d",
+   "mullm_source_sha256": "4ec4124ad65441793eaf0f84deb39b25a4b70bd1441de86c1f18221d86b3e82d",
+   "entries": [
+    "mm3.token_sample"
+   ],
+   "kernel_symbols": [
+    "kernel_mm3_token_sample"
+   ],
+   "ranks": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15
+   ],
+   "launches_per_rank_graphs": 32,
+   "served_device_sha256": "b700395947bcee83bce68f557f429a9aacdbe938edf6d74c6d37c8d2525c947a",
+   "verification": "cake_exact",
+   "mullm_build_id": "ebdb51452b11",
+   "mullm_family": "token_sampler",
+   "nvcc_options": [],
+   "mullm_artifact": {
+    "architecture": "sm_103a",
+    "device_compiler": "cake=d6054ce9a289aacf054096d8cf0082fcfa3d0086;nvrtc=13.4;python=3.13.7;options=",
+    "device_compiler_options": [],
+    "device_sha256": "b700395947bcee83bce68f557f429a9aacdbe938edf6d74c6d37c8d2525c947a",
+    "entries": [
+     {
+      "initialization_attributes": {
+       "cudaFuncAttributeMaxDynamicSharedMemorySize": 167040
+      },
+      "kernel_symbol": "kernel_mm3_token_sample",
+      "name": "mm3.token_sample",
+      "prepare_function": "prepare_mm3_token_sample"
+     },
+     {
+      "initialization_attributes": {
+       "cudaFuncAttributeMaxDynamicSharedMemorySize": 167040
+      },
+      "kernel_symbol": "kernel_mm3_token_sample",
+      "name": "mm3.token_sample_local16",
+      "prepare_function": "prepare_mm3_token_sample_local"
+     }
+    ],
+    "host_compiler": "tvm-ffi:0.1.11:CXX=c++:executable=/usr/bin/aarch64-linux-gnu-g++-13:version=c++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0 Copyright (C) 2023 Free Software Foundation, Inc. This is free software; see the source for copying conditions. There is NO warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.:file-prefix-map",
+    "host_sha256": "56c146d2a007c3896195591698a236138a6034b81d2843b6a72c5abef4d35a6e",
+    "schema": 4,
+    "source_id": "ebdb51452b116aff0d90fee502963d36958b8ec7943ab3115b537d8e39b834c1"
+   },
+   "launch": {
+    "block": [
+     1024,
+     1,
+     1
+    ],
+    "cluster_dimensions": null,
+    "cooperative": false,
+    "function_attributes": [],
+    "kernel_symbol": "kernel_mm3_token_sample",
+    "parameters": [
+     {
+      "kind": "pointer",
+      "name": "Logits",
+      "type": "float32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Control",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "TokenLog",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "Sampling",
+      "type": "int32"
+     },
+     {
+      "kind": "pointer",
+      "name": "State",
+      "type": "uint32"
+     },
+     {
+      "kind": "pointer",
+      "name": "RowStats",
+      "type": "int32"
+     },
+     {
+      "kind": "scalar",
+      "name": "peer_rank",
+      "type": "int32"
+     },
+     {
+      "kind": "param_array",
+      "name": "peers",
+      "type": "uint64"
+     }
+    ],
+    "shared_memory_bytes": 167040,
+    "toolchain": {
+     "cake_revision": "d6054ce9a289aacf054096d8cf0082fcfa3d0086",
+     "compile_options": [],
+     "nvrtc": "13.4",
+     "python": "3.13.7"
+    },
+    "use_pdl": true
+   }
+  }
+ }
+}

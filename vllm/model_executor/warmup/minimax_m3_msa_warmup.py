@@ -18,6 +18,7 @@ from vllm.models.minimax_m3.nvidia.msa_cutlass_sparse_decode import (
 )
 from vllm.models.minimax_m3.nvidia.sparse_attention_msa import (
     MiniMaxM3SparseMSABaseImpl,
+    MiniMaxM3SparseMSANvfp4Impl,
 )
 from vllm.platforms import current_platform
 from vllm.tracing import instrument
@@ -34,8 +35,10 @@ _MSA_KV_CACHE_DTYPES = ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4")
 
 def _msa_prebuild_kwargs(
     vllm_config: "VllmConfig", module: MiniMaxM3SparseAttention
-) -> dict[str, Any] | None:
-    """`fmha_sm100.warmup` arguments for the kernels this rank can request."""
+) -> list[dict[str, Any]]:
+    """`fmha_sm100.warmup` arguments for the kernels this rank can request:
+    one call, or one per kernel side when the NVFP4 attention zero-pads the
+    rank's Q heads to different counts in decode and prefill (TP8, TP16)."""
     impl = module.impl
     indexer = module.indexer.impl
     msa = (
@@ -52,7 +55,7 @@ def _msa_prebuild_kwargs(
     else:
         index_cache_dtype = None
     if not attention and index_cache_dtype is None:
-        return None
+        return []
 
     spec_config = vllm_config.speculative_config
     num_spec = spec_config.num_speculative_tokens if spec_config is not None else 0
@@ -61,7 +64,7 @@ def _msa_prebuild_kwargs(
         num_q_heads=module.num_heads,
         num_kv_heads=module.num_kv_heads,
     )
-    return dict(
+    kwargs: dict[str, Any] = dict(
         kv_cache_dtype=module.kv_cache_dtype if attention else "auto",
         index_cache_dtype=index_cache_dtype,
         num_q_heads=module.num_heads,
@@ -77,6 +80,21 @@ def _msa_prebuild_kwargs(
         prefill_backend=msa.prefill_backend if msa is not None else "cute_dsl",
         device=torch.device("cuda", torch.accelerator.current_device_index()),
     )
+    if not isinstance(msa, MiniMaxM3SparseMSANvfp4Impl) or (
+        msa.decode_q_heads == msa.prefill_q_heads == module.num_heads
+    ):
+        return [kwargs]
+    # The padded head counts differ: plan decode (and the indexer) at one and
+    # prefill at the other.
+    return [
+        {**kwargs, "num_q_heads": msa.decode_q_heads, "sparse_prefill": False},
+        {
+            **kwargs,
+            "num_q_heads": msa.prefill_q_heads,
+            "sparse_decode": False,
+            "index_cache_dtype": None,
+        },
+    ]
 
 
 @instrument(span_name="MiniMax M3 MSA warmup")
@@ -100,11 +118,12 @@ def minimax_m3_msa_warmup(worker: "Worker") -> None:
 
     # Build every native kernel the configuration can request at once instead
     # of compiling each one serially on first use.
-    kwargs = _msa_prebuild_kwargs(worker.vllm_config, sparse_module)
-    if kwargs is not None:
+    prebuilds = _msa_prebuild_kwargs(worker.vllm_config, sparse_module)
+    if prebuilds:
         from vllm.third_party.fmha_sm100 import warmup
 
-        logger.info("MiniMax M3 MSA kernels: %s", warmup(**kwargs))
+        for kwargs in prebuilds:
+            logger.info("MiniMax M3 MSA kernels: %s", warmup(**kwargs))
 
     # Cover sparse prefill (and its CuTe-DSL kernels) through the normal model
     # path.

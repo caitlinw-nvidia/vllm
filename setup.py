@@ -1644,6 +1644,12 @@ package_data = {
         "distributed/kv_transfer/kv_connector/v1/hf3fs/utils/*.cpp",
         # Inkling2 TRT-LLM-gen expert GEMM binding (FlashInfer JIT)
         "models/inkling2/nvidia/ops/*.cu",
+        # MiniMax-M3.1 W16 decode kernels, compiled with NVRTC at warm-up
+        "models/minimax_m3/nvidia/specialized_decode/kernels/w16/kernels.json",
+        "models/minimax_m3/nvidia/specialized_decode/kernels/w16/*/*.cu",
+        "models/minimax_m3/nvidia/specialized_decode/kernels/w16/*.h",
+        "models/minimax_m3/nvidia/specialized_decode/kernels/w16/*/*.h",
+        "models/minimax_m3/nvidia/specialized_decode/kernels/w16/shim/*",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
         "third_party/flash_linear_attention/LICENSE",
