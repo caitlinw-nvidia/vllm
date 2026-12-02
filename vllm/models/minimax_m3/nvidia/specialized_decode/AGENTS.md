@@ -10,21 +10,23 @@ model but, with the switch on, samples its Markov chain in one kernel per
 position (`drafter.py`), fuses its norms with the next MXFP8 quantize
 (`draft_norm.py`) and reads both LM heads' logits through peer memory
 (`peer_logits.py`). The fused kernels are based on NVIDIA's low-latency
-MiniMax-M3 decode kernels.
+MiniMax-M3 decode kernels. At TP16 a second executor runs μLLM's W16 kernels
+instead (see "TP16: the W16 executor").
 
 ## Scope
 
 `specialized_decode_config` (`__init__.py`) reads the setting once, when the
 target model is built. `unsupported()` lists every requirement the deployment
-misses, and every TP rank raises with that list:
+misses, and every TP rank raises with that list. TP16 has its own (see "TP16:
+the W16 executor"); at TP4:
 
 - GPU: SM100 (B200/GB200) or SM103 (B300/GB300).
 - Kernels: every kernel is CuTe DSL (`nvidia-cutlass-dsl`, a vLLM
   dependency), compiled just in time for the live device during warm-up,
   before memory profiling and CUDA graph capture. No nvcc is needed.
 - Runner: Model Runner V2, async scheduling.
-- Parallelism: TP 4 (`SUPPORTED_TP_SIZES`) over the whole world; no pipeline,
-  data (DP attention), expert or context parallelism, no micro-batching.
+- Parallelism: TP 4 over the whole world; no pipeline, data (DP attention),
+  expert or context parallelism, no micro-batching.
 - Speculative decoding: none, or DSpark with at most 7 draft tokens and
   without adaptive verification.
 - Precision: fp8 (E4M3) KV cache (`--kv-cache-dtype fp8`) and fp8 (E4M3)
@@ -52,7 +54,7 @@ off (fp8 KV + fp8 index cache), not the recipe's NVFP4 default.
 
 | File | Contents |
 | --- | --- |
-| `__init__.py` | Row caps, `DecodeConfig` (query length, cache dtypes, autotune/JIT flags), `unsupported()`, `specialized_decode_config()` |
+| `__init__.py` | Row caps, `DecodeConfig` (query length, cache dtypes, autotune/JIT flags, `w16`), `unsupported()` (TP4's and TP16's requirements), `specialized_decode_config()` |
 | `stages.py` | The stage interface: one ABC per stage, with tensor shapes and dtypes; `Stages` (implementations per stage) and `StepStages` (one per stage, for a step) |
 | `stock.py` | Every stage on the ops the stock layers run (the stock-op chain) |
 | `kernel_stages.py` | The `kernels/` registry entries behind the stage interfaces (`Kernel*` adapters) and `KernelContext` (peer transport, bound buffers, kernel instances, per-step page rows and sparse lengths) |
@@ -62,6 +64,8 @@ off (fp8 KV + fp8 index cache), not the recipe's NVFP4 default.
 | `runtime/decode.py` | `SpecializedDecode` (per-layer plans, `plan()`, `run()`), `DecodeStep`, `default_stages()`, `captures_pure_decode()` |
 | `runtime/model_state.py` | `MiniMaxM3SpecializedDecodeModelState`: builds the executor after the weights are loaded and warms it up, before memory profiling |
 | `runtime/warmup.py` | Calls each stage implementation's `warm_up` for the step rows it supports |
+| `runtime/w16_decode.py` | `W16Decode`: the TP16 whole-step executor over `kernels/w16/` (`plan()`, its step's `run()`, its collective build) |
+| `kernels/w16/` | μLLM's W16 kernels as NVRTC sources (`nvrtc.py`), their launch preparation (`*/host.py`) and weight packers (`*/weights.py`); status in its `README.md` |
 | `kernels/` | The kernels and their registry (stage -> implementation + arch/TP/rows envelope); `kernels/wide.py` holds the front and o_proj GEMVs above the fused kernels' rows; each kernel family is a host module plus its CuTe DSL kernel module (`front_kernel.py`, `page_topk_kernel.py`, `sparse_decode_kernel.py`, `post/`, `o_proj/`, `moe/`) |
 
 Outside the package, `../model.py` reads the switch in
@@ -230,6 +234,48 @@ everywhere instead of sizing the collectives differently.
 Swapping a stage never changes the stock path: with the switch off nothing in
 this package runs.
 
+## TP16: the W16 executor
+
+At TP16 (four GB300 trays) `DecodeConfig.w16` selects a whole-step executor,
+`runtime/w16_decode.py` (`W16Decode`), over μLLM's W16 decode kernels in
+`kernels/w16/` (NVRTC sources; their status is in its `README.md`). Each W16
+kernel hands a private layout to the next, so it replaces the whole layer
+chain, not stages; the TP4 stages and `KernelContext` are not used.
+
+- Steps: `plan()` returns a step only for a FULL CUDA graph capture of a pure
+  decode step of one request of 4 rows (DSpark K = 3), without PP tensors,
+  once the build agreed on every rank; every other step runs the stock layers
+  (with the stock MoE deferral cap, `fused_finalize_max_tokens`). In the
+  graph: a step start (`control[0]` = `positions[0]`, the epoch word
+  advanced), layer 0's input norm, each layer's launches in
+  `launch_order.json` order on vLLM's paged NVFP4 KV and index-K caches (the
+  lo graph: no AF-SP4), the final norm in layer 59's all-reduce, and the aux
+  hidden states as the stock forward defines them. vLLM's LM head, logits
+  gather, rejection sampler and DSpark drafter are unchanged.
+- Requirements (`unsupported()`; the others as at TP4): SM103 (`sm_103a`
+  builds); NVFP4 KV and index-K caches without indexer context parallelism;
+  DSpark with exactly 3 draft tokens; a FULL decode graph of one request
+  (capture size 4); `--num-gpu-blocks-override` of at most 8,224 and a max
+  model length of at most 8,224 pages (the kernels' bound; a layer's cache
+  plane holds the whole per-rank pool); the per-layer-contiguous `LBHNC` KV
+  layout (`VLLM_KV_CACHE_LAYOUT` unset, `LBHNC` or `HND`). The build compiles
+  with NVRTC 13.4 or newer (`kernels/w16/nvrtc.py` `select_nvrtc`): the
+  library the `W16_NVRTC_LIB` environment variable names (a path; set it for
+  every rank, with Ray also in `VLLM_RAY_EXTRA_ENV_VARS_TO_COPY`), else the
+  one `cuda.bindings` loads or, when that one is older (it takes the NVRTC of
+  PyTorch's CUDA wheels first), the CUDA toolkit's `lib64/libnvrtc.so.13`
+  (`CUDA_HOME`, `CUDA_PATH` or `/usr/local/cuda`, as for the headers).
+- Build: collective and fail closed like `KernelContext.build` (symmetric
+  peer memory in a fixed order, NVRTC compiles, weights, residency checks;
+  MIN agreement after each phase). The mailboxes rotate statically and the
+  epoch advances once per replay, so every rank must replay the same graphs
+  the same number of times, and no W16 kernel may launch eagerly.
+- Verified on one GB300: five paged attention builds (bit-identical to their
+  served twins) and the single-GPU non-attention launchers (bit-identical to
+  μLLM's launches, 8 of 8). Not yet: the executor on GPUs. vLLM refuses an
+  NVFP4 KV cache at TP16 before the workers start (its NVFP4 attention needs
+  16 query heads per KV head), so how prefill runs at TP16 is open.
+
 ## Serving
 
 GB300, TP4:
@@ -253,4 +299,4 @@ steps of up to 64 rows`.
   sparse decode's plan cache must be audited for host reads first.
 - A low-batch target LM head / fused rejection sampler.
 - The fused post + MoE engine above 8 rows (the c = 2..8 steps at K = 7).
-- TP 8/16 (`unsupported()` accepts TP 4 only).
+- TP 8 (`SUPPORTED_TP_SIZES` holds 4 and, for the W16 executor, 16).
