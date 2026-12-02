@@ -242,6 +242,7 @@ if TYPE_CHECKING:
     VLLM_MINIMAX_M3_LOW_BATCH_FUSED_FRONT: bool = False
     VLLM_MINIMAX_M3_LOW_BATCH_FFN_TP8: bool = False
     VLLM_MINIMAX_M3_LOW_BATCH_ATTN_PAD_HEADS: bool = False
+    VLLM_MINIMAX_M3_LOW_BATCH_ATTN_CLUSTER: bool = False
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
@@ -1908,6 +1909,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # low_batch_decode/__init__.py.
     "VLLM_MINIMAX_M3_LOW_BATCH_ATTN_PAD_HEADS": lambda: (
         os.getenv("VLLM_MINIMAX_M3_LOW_BATCH_ATTN_PAD_HEADS", "0") == "1"
+    ),
+    # MiniMax-M3 low-batch decode (decode_backend=low_batch): run the CTAs of
+    # each row of the low-batch sparse attention as one cluster. Read by
+    # low_batch_decode/__init__.py.
+    "VLLM_MINIMAX_M3_LOW_BATCH_ATTN_CLUSTER": lambda: (
+        os.getenv("VLLM_MINIMAX_M3_LOW_BATCH_ATTN_CLUSTER", "0") == "1"
     ),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
     # reduce-scatter using the SM100 BF16/MXFP8 GEMM-RS kernel (Kimi-K3
