@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The low-batch decode executor (`low_batch_decode/runtime/decode.py`) on
 stub layers: which forwards it plans, the attention metadata a step takes,
-the layer loop with its aux hidden states, and the path each layer takes.
+the layer loop with its aux hidden states, the path each layer takes, and
+when the fused attention front (`runtime/front.py`) is built and taken.
 
 The kernels, the fused all-reduce + norm and the forward context are
 recording stubs, so these tests need no particular GPU; they run where the
@@ -49,6 +50,7 @@ class _LowBatchAttention:
 
     def run(self, step, q, index_q, kv_cache, index_cache):
         self.log.append((self.idx, "low_batch_attention", step))
+        self.inputs = (q, index_q, kv_cache, index_cache)
         return q + 100
 
 
@@ -317,3 +319,144 @@ def test_ffn_falls_back_when_the_low_batch_ffn_declines(decode):
     layer = _Layer(log, 0, moe=moe)
     decode.LowBatchDecode._ffn(layer, torch.zeros(ROWS, HIDDEN))
     assert log == [(0, "unfinalized_moe")]
+
+
+class _Front:
+    """Stands in for `runtime.front.FusedFront`: runs on `layers`."""
+
+    def __init__(self, log, layers):
+        self.log, self.layers = log, layers
+        self.out: tuple | None = None
+
+    def takes(self, layer, pending, residual, positions):
+        return any(layer is taken for taken in self.layers) and residual is not None
+
+    def run(self, layer, pending, residual, positions):
+        self.log.append((layer.idx, "fused_front"))
+        q = torch.full_like(pending, 7.0)
+        self.out = (q, q[:, :1], residual + 1)
+        return self.out
+
+
+def test_fused_front_needs_its_switch(decode, monkeypatch):
+    """`build_fused_front` builds the fronts once, and only with
+    VLLM_MINIMAX_M3_LOW_BATCH_FUSED_FRONT=1."""
+    from vllm.models.minimax_m3.nvidia.low_batch_decode.runtime import front
+
+    built: list = []
+
+    def build_fused_front(executor):
+        built.append(executor)
+        return "fronts"
+
+    monkeypatch.setattr(front, "build_fused_front", build_fused_front)
+    executor = _executor(decode, _layers([]))
+    monkeypatch.delenv(front.ENV, raising=False)
+    executor.build_fused_front()
+    assert executor.front is None and built == []
+    monkeypatch.setenv(front.ENV, "1")
+    executor.build_fused_front()
+    executor.build_fused_front()
+    assert executor.front == "fronts" and built == [executor]
+
+
+def test_layer_loop_with_the_fused_front(decode):
+    """A layer the front takes skips its input norm, qkv projection and KV
+    insert: the low-batch attention reads the front's queries and the layer's
+    caches, and its aux hidden state is the front's residual."""
+    log: list = []
+    layers = _layers(log)
+    executor = _executor(decode, layers, aux_layers=(1, 3))
+    for i in (1, 3):
+        attn = layers[i].self_attn
+        attn.low_batch_attention = _LowBatchAttention(log, i)
+        attn.kv_cache = torch.zeros(1)
+        attn.indexer.index_cache.kv_cache = torch.zeros(2)
+    front = _Front(log, [layers[1]])
+    executor.front = front
+    aux: list[torch.Tensor] = []
+    hidden_states = torch.ones(ROWS, HIDDEN)
+    positions = torch.zeros(ROWS, dtype=torch.int64)
+
+    decode.DecodeStep(executor, "step").run(hidden_states, positions, aux)
+
+    assert log == [
+        (0, "stock_attention"),
+        (0, "mlp"),
+        (1, "fused_front"),
+        (1, "low_batch_attention", "step"),
+        (1, "low_batch_ffn"),
+        (2, "stock_attention"),
+        (2, "unfinalized_moe"),
+        (3, "low_batch_attention", "step"),
+        (3, "stock_moe"),
+    ]
+    assert layers[1].residual_in is None
+    assert front.out is not None
+    q, index_q, residual = front.out
+    attn = layers[1].self_attn
+    got = attn.low_batch_attention.inputs
+    assert got[0] is q and got[1] is index_q
+    assert got[2] is attn.kv_cache and got[3] is attn.indexer.index_cache.kv_cache
+    torch.testing.assert_close(aux[0], residual, rtol=0, atol=0)
+    assert aux[0].data_ptr() != residual.data_ptr()
+
+    # Without the low-batch attention's metadata the front is not taken.
+    log.clear()
+    decode.DecodeStep(executor, None).run(hidden_states, positions, [])
+    assert (1, "fused_front") not in log
+
+
+def test_fused_front_takes_only_an_open_finalize():
+    """The front takes a layer's input only when the previous MoE layer left
+    its top-k finalize open, in the shapes the kernel reads."""
+    from vllm.model_executor.layers.fused_moe.moe_output import (
+        MoEOutput,
+        UnfinalizedMoEOutput,
+    )
+    from vllm.models.minimax_m3.nvidia.low_batch_decode.runtime.front import (
+        HIDDEN as FRONT_HIDDEN,
+    )
+    from vllm.models.minimax_m3.nvidia.low_batch_decode.runtime.front import (
+        FusedFront,
+    )
+
+    rows, top_k = 4, 4
+    layer = SimpleNamespace()
+    layers: dict = {id(layer): None}
+    front = FusedFront(layers, max_rows=16, transport=None)
+
+    def bf16(*shape):
+        return torch.zeros(*shape, dtype=torch.bfloat16)
+
+    def pending(shared=True, **kwargs):
+        routed = UnfinalizedMoEOutput(
+            gemm2_permuted=bf16(rows * top_k + 3, FRONT_HIDDEN),
+            expert_weights=torch.zeros(rows, top_k),
+            expanded_idx_to_permuted_idx=torch.zeros(rows, top_k, dtype=torch.int32),
+        )
+        return MoEOutput(
+            routed=routed,
+            shared_output=bf16(rows, FRONT_HIDDEN) if shared else None,
+            **kwargs,
+        )
+
+    residual = bf16(rows, FRONT_HIDDEN)
+    positions = torch.zeros(rows, dtype=torch.int64)
+    assert front.takes(layer, pending(), residual, positions)
+    assert front.takes(layer, pending(shared=False), residual, positions)
+    # Another layer, the first layer (no residual yet), a finalized output, a
+    # routed scale left to the consumer, more rows than the front's buckets,
+    # int32 positions.
+    assert not front.takes(SimpleNamespace(), pending(), residual, positions)
+    assert not front.takes(layer, pending(), None, positions)
+    assert not front.takes(layer, residual, residual, positions)
+    assert not front.takes(layer, MoEOutput(routed=residual), residual, positions)
+    assert not front.takes(
+        layer, pending(routed_scaling_factor=2.0), residual, positions
+    )
+    many = 17
+    assert not front.takes(
+        layer, pending(), bf16(many, FRONT_HIDDEN), torch.zeros(many, dtype=torch.int64)
+    )
+    assert not front.takes(layer, pending(), residual, positions.int())

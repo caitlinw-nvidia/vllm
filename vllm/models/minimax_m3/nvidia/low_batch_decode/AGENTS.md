@@ -59,6 +59,7 @@ modules. The configuration decides this, so every rank agrees.
 | --- | --- |
 | `__init__.py` | The setting, the startup checks, the capture gate |
 | `runtime/decode.py` | `LowBatchDecode` (`plan`, the step's attention metadata, the layer loop) and `DecodeStep` |
+| `runtime/front.py` | The fused attention front's collective build (`build_fused_front`, `VLLM_MINIMAX_M3_LOW_BATCH_FUSED_FRONT=1`) and `FusedFront` (`takes`, `run`) |
 | `attention/__init__.py` | `build_low_batch_attention`, `LowBatchAttention` (`accepts`, `run`), `prepare_step`, `MAX_ROWS` |
 | `attention/indexer_cute.py` | The step's list of pages to score and each query row's record (`prepare_step`), and the index scores, one persistent launch a layer (TMA page copies) |
 | `attention/sparse_cute.py` | Eight CTAs a row: top-15 (ranked by the CTA's 256 threads) + local page, attention over them; the row's last CTA merges and writes o_proj's MXFP8 input |

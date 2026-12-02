@@ -273,6 +273,10 @@ def test_low_batch_builds_the_executor(checkpoint, dist_init, monkeypatch):
         moes[0].process_weights_after_loading()
     moes[-1].process_weights_after_loading()
     assert moes[-1].low_batch_ffn is None
+    # The backbone's hook builds the fused attention front only when asked.
+    monkeypatch.delenv("VLLM_MINIMAX_M3_LOW_BATCH_FUSED_FRONT", raising=False)
+    backbone.process_weights_after_loading()
+    assert executor.front is None
 
 
 def test_low_batch_needs_a_deferring_moe(checkpoint, dist_init, monkeypatch):

@@ -239,6 +239,7 @@ if TYPE_CHECKING:
     VLLM_MINIMAX_M3_QKV_FUSED_EPILOGUE_MIN_TOKENS: str = ""
     VLLM_MINIMAX_M3_QKV_FUSED_EPILOGUE_SMALL_M: bool = False
     VLLM_MINIMAX_M3_INPUT_NORM_MXFP8: bool = False
+    VLLM_MINIMAX_M3_LOW_BATCH_FUSED_FRONT: bool = False
     VLLM_ENABLE_GEMM_RS: bool = False
     VLLM_BLOCKSCALE_FP8_GEMM_FLASHINFER: bool = True
     VLLM_USE_FLASHINFER_MOE_INT4: bool = False
@@ -1887,6 +1888,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # No effect at TP > 1.
     "VLLM_MINIMAX_M3_INPUT_NORM_MXFP8": lambda: (
         os.getenv("VLLM_MINIMAX_M3_INPUT_NORM_MXFP8", "0") == "1"
+    ),
+    # MiniMax-M3 low-batch decode (decode_backend=low_batch): run the fused
+    # attention front, with the NVFP4 KV and index-K cache stores. Read by
+    # low_batch_decode/runtime/front.py.
+    "VLLM_MINIMAX_M3_LOW_BATCH_FUSED_FRONT": lambda: (
+        os.getenv("VLLM_MINIMAX_M3_LOW_BATCH_FUSED_FRONT", "0") == "1"
     ),
     # Fuse eligible sequence-parallel row-parallel projections with their TP
     # reduce-scatter using the SM100 BF16/MXFP8 GEMM-RS kernel (Kimi-K3
