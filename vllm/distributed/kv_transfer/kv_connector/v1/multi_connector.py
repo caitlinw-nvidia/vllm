@@ -266,6 +266,19 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return any(c.requires_kv_delivery for c in self._connectors)
 
     @classmethod
+    def supports_private_kv_cache_pools(
+        cls, kv_transfer_config: "KVTransferConfig"
+    ) -> bool:
+        children = [
+            KVTransferConfig(**{"engine_id": kv_transfer_config.engine_id, **c})
+            for c in kv_transfer_config.kv_connector_extra_config.get("connectors", [])
+        ]
+        return bool(children) and all(
+            KVConnectorFactory.get_connector_class(c).supports_private_kv_cache_pools(c)
+            for c in children
+        )
+
+    @classmethod
     def supports_sleep_mode(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         children = [
             KVTransferConfig(**{"engine_id": kv_transfer_config.engine_id, **c})
