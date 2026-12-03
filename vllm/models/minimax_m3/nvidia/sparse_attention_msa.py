@@ -9,7 +9,9 @@ verification, with Triton split-K as the fallback.
 
 `MiniMaxM3SparseMSANvfp4Impl` serves NVFP4 KV caches, reading vLLM's packed
 pages directly with only the E4M3 query: decode and prefill both run the CUTLASS
-Q8KV4 kernels.
+Q8KV4 kernels. With VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS=1 a rank with 8 or 4
+Q heads per KV head (TP8, TP16) runs them on each KV head's query heads
+zero-padded to a count they serve: 16 in prefill and, below 8, 8 in decode.
 """
 
 import functools
@@ -92,17 +94,37 @@ def _get_msa_cutlass_min_batch_size() -> int | None:
     return int(value) if value is not None else None
 
 
-# Q heads per KV head the Q8KV4 prefill kernel serves, and the ratio it can
-# serve with a padded query (the Q8KV4 decode serves both).
+# Q heads per KV head the Q8KV4 prefill kernel serves, and the ratios it can
+# serve with a padded query: 8 (TP8) and 4 (TP16).
 _Q8KV4_PREFILL_Q_HEADS_PER_KV = 16
-_Q8KV4_PADDED_PREFILL_Q_HEADS_PER_KV = 8
+_Q8KV4_PADDED_PREFILL_Q_HEADS_PER_KV = (4, 8)
+# The Q8KV4 decode serves 8 and 16 Q heads per KV head: with the padded prefill
+# on, a rank with fewer (TP16: 4) decodes its query zero-padded to 8.
+_Q8KV4_PADDED_DECODE_Q_HEADS_PER_KV = 8
 
 
 def _q8kv4_prefill_pad_heads_enabled() -> bool:
-    """VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS=1: on a rank with 8 Q heads per KV
-    head (e.g. TP8), the NVFP4 prefill pads its query to the 16 the Q8KV4
-    kernel serves."""
+    """VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS=1: on a rank with 8 or 4 Q heads
+    per KV head (e.g. TP8, TP16), the NVFP4 prefill pads its query to the 16
+    the Q8KV4 kernel serves, and with 4 the decode pads it to 8."""
     return envs.VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS
+
+
+def q8kv4_decode_num_heads(num_heads: int, num_kv_heads: int) -> int:
+    """The Q heads the Q8KV4 decode runs for a rank of `num_heads` query heads
+    over `num_kv_heads` KV heads: the rank's own, or, with
+    VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS=1 and fewer than 8 per KV head
+    (TP16: 4), 8 per KV head with each KV head's real heads first and zero heads
+    after."""
+    if (
+        num_kv_heads > 0
+        and num_heads % num_kv_heads == 0
+        and num_heads // num_kv_heads in _Q8KV4_PADDED_PREFILL_Q_HEADS_PER_KV
+        and num_heads // num_kv_heads < _Q8KV4_PADDED_DECODE_Q_HEADS_PER_KV
+        and _q8kv4_prefill_pad_heads_enabled()
+    ):
+        return _Q8KV4_PADDED_DECODE_Q_HEADS_PER_KV * num_kv_heads
+    return num_heads
 
 
 def _dequantize_query(
@@ -233,9 +255,15 @@ _padded_prefill_buffers: weakref.WeakValueDictionary[tuple, _PaddedPrefillBuffer
 
 
 def _shared_padded_prefill_buffers(
-    device_index: int, max_tokens: int, num_kv_heads: int, head_size: int
+    device_index: int,
+    max_tokens: int,
+    num_kv_heads: int,
+    head_size: int,
+    num_heads: int,
 ) -> _PaddedPrefillBuffers:
-    key = (device_index, max_tokens, num_kv_heads, head_size)
+    # Keyed by the real heads too: layers with fewer real heads per KV head
+    # must not read heads that layers with more wrote.
+    key = (device_index, max_tokens, num_kv_heads, head_size, num_heads)
     if (buffers := _padded_prefill_buffers.get(key)) is not None:
         return buffers
     buffers = _PaddedPrefillBuffers(device_index, max_tokens, num_kv_heads, head_size)
@@ -280,18 +308,36 @@ def _pad_prefill_query(query: torch.Tensor, padded: torch.Tensor) -> torch.Tenso
     return padded.view(tokens, -1, head_size)
 
 
-def _unpad_prefill_output(padded: torch.Tensor, out: torch.Tensor) -> None:
+def _unpad_prefill_output(
+    padded: torch.Tensor,
+    out: torch.Tensor,
+    padded_heads_per_kv: int = _Q8KV4_PREFILL_Q_HEADS_PER_KV,
+) -> None:
     """Copy the real heads of the padded prefill's output `padded` `[tokens,
     num_kv_heads * 16, head_size]` into `out` `[tokens, num_kv_heads * n,
-    head_size]`: the first n heads of each KV head's group."""
+    head_size]`: the first n heads of each KV head's group. The padded decode
+    passes its group size (`padded_heads_per_kv`, 8)."""
     tokens, num_heads, head_size = out.shape
-    num_kv_heads = padded.shape[1] // _Q8KV4_PREFILL_Q_HEADS_PER_KV
+    num_kv_heads = padded.shape[1] // padded_heads_per_kv
     heads_per_kv = num_heads // num_kv_heads
     out.view(tokens, num_kv_heads, heads_per_kv, head_size).copy_(
-        padded.view(tokens, num_kv_heads, _Q8KV4_PREFILL_Q_HEADS_PER_KV, head_size)[
+        padded.view(tokens, num_kv_heads, padded_heads_per_kv, head_size)[
             :, :, :heads_per_kv
         ]
     )
+
+
+def _padded_decode_query(query: torch.Tensor, num_kv_heads: int) -> torch.Tensor:
+    """The padded Q8KV4 decode's query: `query` `[tokens, num_kv_heads * n,
+    head_size]` as a new contiguous `[tokens, num_kv_heads * 8, head_size]`
+    whose KV head groups are the n real heads followed by zero heads."""
+    tokens, _, head_size = query.shape
+    padded = torch.zeros(
+        (tokens, num_kv_heads, _Q8KV4_PADDED_DECODE_Q_HEADS_PER_KV, head_size),
+        dtype=query.dtype,
+        device=query.device,
+    )
+    return _pad_prefill_query(query, padded)
 
 
 @dataclass
@@ -337,6 +383,12 @@ class MiniMaxM3SparseMSAMetadataBuilder(MiniMaxM3SparseMetadataBuilder):
         # format to distinguish E4M3 (supported) from E5M2 before planning.
         self.kv_cache_dtype = vllm_config.cache_config.cache_dtype
         self.decode_backend = vllm_config.attention_config.minimax_m3_msa_decode_backend
+        if is_nvfp4_kv_cache(self.kv_cache_dtype):
+            # Plan the Q heads the Q8KV4 decode runs, zero padding included
+            # (VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS; MiniMaxM3SparseMSANvfp4Impl).
+            self.num_q_heads = q8kv4_decode_num_heads(
+                self.num_q_heads, self.num_kv_heads
+            )
         self.q8kv4_decode = uses_q8kv4_decode(
             kv_cache_dtype=self.kv_cache_dtype,
             num_q_heads=self.num_q_heads,
@@ -675,6 +727,12 @@ class MiniMaxM3SparseMSANvfp4Impl(MiniMaxM3SparseMSABaseImpl):
     Decode and prefill run the CUTLASS Q8KV4 kernels, which read the E4M3
     query; there is no BF16-query kernel and no Triton fallback. Both can
     write the output as MXFP8 instead of BF16 (`forward(output_mxfp8=...)`).
+
+    With VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS=1 a rank with 8 or 4 Q heads
+    per KV head runs the prefill on its query zero-padded to 16 per KV head
+    (`prefill_num_heads`) and, with 4, the decode on it zero-padded to 8
+    (`decode_num_heads`), and keeps the real heads' outputs. The padded paths
+    write BF16 only: the MXFP8 output is not offered.
     """
 
     use_cutlass_decode = True
@@ -707,10 +765,17 @@ class MiniMaxM3SparseMSANvfp4Impl(MiniMaxM3SparseMSABaseImpl):
             and current_platform.is_device_capability_family(100)
         ):
             raise ValueError("MiniMax M3 NVFP4 KV cache requires an SM100-family GPU")
+        # With 4 Q heads per KV head (e.g. TP16) and the switch, the decode pads
+        # its query to the 8 the Q8KV4 decode serves; like the prefill's, each
+        # row of its tiles is one (token, head) that reads no other row.
+        self.decode_num_heads = q8kv4_decode_num_heads(
+            self.num_heads, self.num_kv_heads
+        )
+        self.decode_pad_heads = self.decode_num_heads != self.num_heads
         # NVFP4 decodes only on CUTLASS, whatever msa_decode_backend says.
         if not supports_cutlass_sparse_decode(
             decode_backend="cutlass",
-            num_q_heads=self.num_heads,
+            num_q_heads=self.decode_num_heads,
             num_kv_heads=self.num_kv_heads,
             kv_cache_dtype=self.kv_cache_dtype,
             page_size=self.block_size,
@@ -721,12 +786,14 @@ class MiniMaxM3SparseMSANvfp4Impl(MiniMaxM3SparseMSABaseImpl):
                 f"(num_heads={self.num_heads}, num_kv_heads={self.num_kv_heads}, "
                 f"block_size={self.block_size}, topk_blocks={self.topk_blocks})"
             )
-        # With 8 Q heads per KV head (e.g. TP8) the prefill can pad its query
-        # to the 16 the Q8KV4 kernel serves: each row of its tiles is one
-        # (token, head) whose softmax, P x V and split combine read no other
+        # With 8 or 4 Q heads per KV head (e.g. TP8, TP16) the prefill can pad
+        # its query to the 16 the Q8KV4 kernel serves: each row of its tiles is
+        # one (token, head) whose softmax, P x V and split combine read no other
         # row, so the real heads come out as an unpadded call computes them.
         self.prefill_pad_heads = (
-            self.num_heads == _Q8KV4_PADDED_PREFILL_Q_HEADS_PER_KV * self.num_kv_heads
+            self.num_heads % self.num_kv_heads == 0
+            and self.num_heads // self.num_kv_heads
+            in _Q8KV4_PADDED_PREFILL_Q_HEADS_PER_KV
             and _q8kv4_prefill_pad_heads_enabled()
         )
         self.prefill_num_heads = (
@@ -757,13 +824,18 @@ class MiniMaxM3SparseMSANvfp4Impl(MiniMaxM3SparseMSABaseImpl):
             # output (VLLM_MINIMAX_M3_MSA_MXFP8_OUTPUT) is not offered.
             self.supports_mxfp8_output = False
             self._padded_prefill = _shared_padded_prefill_buffers(
-                device_index, launch_tokens, self.num_kv_heads, self.head_size
+                device_index,
+                launch_tokens,
+                self.num_kv_heads,
+                self.head_size,
+                self.num_heads,
             )
             logger.info_once(
-                "MiniMax M3 NVFP4 MSA: CUTLASS Q8KV4 decode at %d Q heads per KV "
-                "head; the Q8KV4 prefill pads its query to %d with zero heads "
-                "(VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS=1).",
+                "MiniMax M3 NVFP4 MSA: %d Q heads per KV head; the CUTLASS Q8KV4 "
+                "decode runs %d and the Q8KV4 prefill %d per KV head, the rest "
+                "zero heads (VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS=1).",
                 self.num_heads // self.num_kv_heads,
+                self.decode_num_heads // self.num_kv_heads,
                 _Q8KV4_PREFILL_Q_HEADS_PER_KV,
             )
         else:
@@ -848,11 +920,21 @@ class MiniMaxM3SparseMSANvfp4Impl(MiniMaxM3SparseMSABaseImpl):
                     f"CUTLASS decode was not planned for {main_md.num_decodes} "
                     f"requests with query length {d.decode_query_len}"
                 )
+            decode_q = q_fp8[:nd]
+            decode_out = None if out is None else out[:nd]
+            if self.decode_pad_heads:
+                # The kernel's query and BF16 output over the padded heads;
+                # only the real heads are copied back.
+                assert out is not None and output_mxfp8 is None
+                decode_q = _padded_decode_query(decode_q, self.num_kv_heads)
+                decode_out = torch.empty(
+                    decode_q.shape, dtype=out.dtype, device=out.device
+                )
             msa_cutlass_sparse_decode(
-                q_fp8[:nd],
+                decode_q,
                 kv_cache,
                 topk[:nd],
-                None if out is None else out[:nd],
+                decode_out,
                 msa_metadata,
                 scale=self.scale,
                 q_scale_float=q_scale_float,
@@ -866,6 +948,11 @@ class MiniMaxM3SparseMSANvfp4Impl(MiniMaxM3SparseMSABaseImpl):
                     else (output_mxfp8[0][:nd], output_mxfp8[1])
                 ),
             )
+            if self.decode_pad_heads:
+                assert out is not None and decode_out is not None
+                _unpad_prefill_output(
+                    decode_out, out[:nd], _Q8KV4_PADDED_DECODE_Q_HEADS_PER_KV
+                )
 
         if main_md.num_prefills > 0:
             p = main_md.prefill

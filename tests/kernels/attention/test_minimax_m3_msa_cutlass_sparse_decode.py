@@ -1102,6 +1102,9 @@ def test_msa_cutlass_decode_refuses_mxfp8_output_without_msa49(
         pytest.param(64, 4, 1, 1, True, id="tp1-small-batch-query-len-1"),
         pytest.param(64, 4, 8, 8, False, id="tp1-query-len-8"),
         pytest.param(16, 1, 16, 4, True, id="tp4-query-len-4"),
+        # 8 Q heads per KV head: the kernel's 8-head variant (TP8, and TP16
+        # zero-padded to 8).
+        pytest.param(8, 1, 16, 4, True, id="tp8-query-len-4"),
         # 1024 x 8 x 16 = 131072 query-head rows, past the kv_mode 3 work list.
         pytest.param(16, 1, 512, 8, True, id="tp4-query-len-8-1024-requests"),
     ],
@@ -1293,18 +1296,29 @@ def _skip_without_q8kv4_prefill(num_q_heads: int, num_kv_heads: int) -> None:
 
 @pytest.mark.parametrize(
     ("num_q_heads", "num_kv_heads"),
-    [pytest.param(64, 4, id="tp1"), pytest.param(16, 1, id="tp4")],
+    [
+        pytest.param(64, 4, id="tp1"),
+        pytest.param(16, 1, id="tp4"),
+        # Fewer than 16 Q heads per KV head: zero-padded to 16
+        # (VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS=1).
+        pytest.param(8, 1, id="tp8"),
+        pytest.param(4, 1, id="tp16"),
+    ],
 )
 def test_msa_prefill_nvfp4_matches_triton_on_dequantized_cache(
     num_q_heads: int,
     num_kv_heads: int,
     default_vllm_config,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """MSA prefill reads NVFP4 pages as their exact dequantized values,
     including chunked prefill over cached context, with the fp8 q the fused
     insert writes (the only q it writes on this path), on the CUTLASS Q8KV4
-    kernel."""
-    _skip_without_q8kv4_prefill(num_q_heads, num_kv_heads)
+    kernel; ranks with fewer than 16 Q heads per KV head (TP8, TP16) run it
+    zero-padded."""
+    _skip_without_q8kv4_prefill(16 * num_kv_heads, num_kv_heads)
+    if num_q_heads < 16 * num_kv_heads:
+        monkeypatch.setenv("VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS", "1")
     torch.manual_seed(0)
     q_lens = [300, 128, 77]
     seq_lens_list = [300, 640, 1100]
@@ -1485,45 +1499,47 @@ def test_nvfp4_kv_cache_with_tp8_fails_at_config_time(architecture: str) -> None
     "architecture",
     ["MiniMaxM3SparseForCausalLM", "MiniMaxM3SparseForConditionalGeneration"],
 )
-def test_nvfp4_kv_cache_with_tp8_pads_prefill_at_config_time(
+def test_nvfp4_kv_cache_with_tp8_and_tp16_pads_at_config_time(
     architecture: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS=1 accepts 8 query heads per KV
-    head (TP8) with an NVFP4 KV cache; 4 per KV head (TP16) is still refused,
-    since the Q8KV4 decode serves only 8 or 16."""
+    """VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS=1 accepts 8 (TP8) and 4 (TP16)
+    query heads per KV head with an NVFP4 KV cache: the prefill pads to 16, and
+    the Q8KV4 decode serves 8 or pads 4 to 8. More than 16 per KV head is still
+    refused."""
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
     monkeypatch.setenv("VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS", "1")
-    text_config = SimpleNamespace(num_attention_heads=64, num_key_value_heads=4)
+
+    def vllm_config(tensor_parallel_size: int, num_kv_heads: int = 4):
+        text_config = SimpleNamespace(
+            num_attention_heads=64, num_key_value_heads=num_kv_heads
+        )
+        return SimpleNamespace(
+            model_config=SimpleNamespace(hf_text_config=text_config),
+            cache_config=SimpleNamespace(cache_dtype="nvfp4"),
+            parallel_config=SimpleNamespace(tensor_parallel_size=tensor_parallel_size),
+        )
+
     verify = MODELS_CONFIG_MAP[architecture].verify_and_update_config
-    for tensor_parallel_size in (1, 2, 4, 8):
-        verify(
-            SimpleNamespace(
-                model_config=SimpleNamespace(hf_text_config=text_config),
-                cache_config=SimpleNamespace(cache_dtype="nvfp4"),
-                parallel_config=SimpleNamespace(
-                    tensor_parallel_size=tensor_parallel_size
-                ),
-            )
-        )
-    with pytest.raises(ValueError, match="NVFP4 KV cache with tensor_parallel_size=16"):
-        verify(
-            SimpleNamespace(
-                model_config=SimpleNamespace(hf_text_config=text_config),
-                cache_config=SimpleNamespace(cache_dtype="nvfp4"),
-                parallel_config=SimpleNamespace(tensor_parallel_size=16),
-            )
-        )
+    for tensor_parallel_size in (1, 2, 4, 8, 16):
+        verify(vllm_config(tensor_parallel_size))
+    with pytest.raises(ValueError, match="NVFP4 KV cache with tensor_parallel_size=1"):
+        verify(vllm_config(1, num_kv_heads=2))
 
 
+@pytest.mark.parametrize("heads_per_kv", [8, 4], ids=["tp8", "tp16"])
 @pytest.mark.parametrize("num_kv_heads", [1, 2])
 def test_msa_prefill_nvfp4_padded_heads_match_unpadded(
-    num_kv_heads: int, default_vllm_config, monkeypatch: pytest.MonkeyPatch
+    num_kv_heads: int,
+    heads_per_kv: int,
+    default_vllm_config,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS=1, a rank with 8 Q heads per
-    KV head prefills on the Q8KV4 kernel through a zero-padded 16-head query.
-    Each half of a 16-head rank's heads (the two TP8 ranks that split a TP4
-    rank) comes out bitwise as the 16-head call computes it."""
+    """With VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS=1, a rank with 8 or 4 Q
+    heads per KV head prefills on the Q8KV4 kernel through a zero-padded
+    16-head query. Each part of a 16-head rank's heads (the two TP8 or four
+    TP16 ranks that split a TP4 rank) comes out bitwise as the 16-head call
+    computes it."""
     _skip_without_q8kv4_prefill(16 * num_kv_heads, num_kv_heads)
     torch.manual_seed(0)
     q_lens = [300, 128, 77]
@@ -1576,32 +1592,154 @@ def test_msa_prefill_nvfp4_padded_heads_match_unpadded(
             ),
         )
         monkeypatch.setenv("VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS", "1")
-        padded = MiniMaxM3SparseMSANvfp4Impl(num_heads=8 * num_kv_heads, **common)
+        padded = MiniMaxM3SparseMSANvfp4Impl(
+            num_heads=heads_per_kv * num_kv_heads, **common
+        )
         assert (
             padded.prefill_pad_heads and padded.prefill_num_heads == 16 * num_kv_heads
         )
         assert not padded.supports_mxfp8_output
-        for half in (slice(0, 8), slice(8, 16)):
+        for start in range(0, 16, heads_per_kv):
+            part = slice(start, start + heads_per_kv)
             actual = padded.forward(
                 layer,
-                query16[:, :, half].reshape(total_q, -1),
+                query16[:, :, part].reshape(total_q, -1),
                 kv_cache,
                 torch.full(
-                    (total_q, 8 * num_kv_heads * HEAD_DIM),
+                    (total_q, heads_per_kv * num_kv_heads * HEAD_DIM),
                     float("nan"),
                     dtype=torch.bfloat16,
                     device="cuda",
                 ),
             )
             current_platform.synchronize()
-            want = expected.view(total_q, num_kv_heads, 16, HEAD_DIM)[:, :, half]
+            want = expected.view(total_q, num_kv_heads, 16, HEAD_DIM)[:, :, part]
             assert torch.equal(
-                actual.view(total_q, num_kv_heads, 8, HEAD_DIM).view(torch.int16),
+                actual.view(total_q, num_kv_heads, heads_per_kv, HEAD_DIM).view(
+                    torch.int16
+                ),
                 want.view(torch.int16),
             )
     # Nothing writes the pad heads: they stay zero across calls and layers.
     assert padded._padded_prefill is not None
-    assert not padded._padded_prefill.query[:, :, 8:].view(torch.uint8).any()
+    assert not padded._padded_prefill.query[:, :, heads_per_kv:].view(torch.uint8).any()
+
+
+@pytest.mark.parametrize("num_kv_heads", [1, 2])
+def test_msa_decode_nvfp4_padded_heads_match_unpadded(
+    num_kv_heads: int, default_vllm_config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS=1, a rank with 4 Q heads per
+    KV head (TP16) decodes on the Q8KV4 kernel through a zero-padded 8-head
+    query, planned for 8 heads. Each half of an 8-head rank's heads (the two
+    TP16 ranks that split a TP8 rank) comes out bitwise as the 8-head call
+    computes it, and rows past the batch are not written."""
+    query_len = 4
+    seq_lens_list = [257, 513, 1100]
+    num_rows = len(seq_lens_list) * query_len
+    seq_lens = torch.tensor(seq_lens_list, dtype=torch.int32, device="cuda")
+    block_table, num_pages = _make_paged_layout(seq_lens_list)
+    k_scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
+    v_scale = torch.tensor(1.0, dtype=torch.float32, device="cuda")
+    kv_cache, _ = _make_nvfp4_kv_cache(
+        num_pages, num_kv_heads, "nvfp4", k_scale, v_scale
+    )
+    topk = _make_topk(seq_lens_list, num_kv_heads, query_len)
+    torch.manual_seed(0)
+    query8 = torch.randn(
+        num_rows, num_kv_heads, 8, HEAD_DIM, dtype=torch.bfloat16, device="cuda"
+    ).to(torch.float8_e4m3fn)
+    layer_name = "model.layers.0.self_attn.attn"
+    layer = SimpleNamespace(
+        layer_name=layer_name,
+        topk_indices_buffer=topk,
+        _q_scale_float=1.0,
+        _k_scale=k_scale,
+        _v_scale=v_scale,
+    )
+    msa_cutlass = prepare_decode_metadata(
+        block_table,
+        seq_lens,
+        seq_lens.cpu(),
+        query_len,
+        num_q_heads=8 * num_kv_heads,
+        num_kv_heads=num_kv_heads,
+        page_size=BLOCK_SIZE,
+        topk_blocks=TOPK,
+        q8kv4=True,
+        plan_cache=MSACutlassDecodePlanCache(),
+    )
+    metadata = MiniMaxM3SparseMetadata(
+        seq_lens=seq_lens,
+        max_seq_len=max(seq_lens_list),
+        slot_mapping=torch.empty(num_rows, dtype=torch.int64, device="cuda"),
+        num_actual_tokens=num_rows,
+        num_decodes=len(seq_lens_list),
+        num_decode_tokens=num_rows,
+        num_prefills=0,
+        num_prefill_tokens=0,
+        decode=MiniMaxM3SparseMSADecodeMetadata(
+            seq_lens=seq_lens,
+            block_table=block_table,
+            decode_query_len=query_len,
+            msa_cutlass=msa_cutlass,
+        ),
+    )
+    common = dict(
+        head_size=HEAD_DIM,
+        scale=SM_SCALE,
+        num_kv_heads=num_kv_heads,
+        topk_blocks=TOPK,
+        sparse_block_size=BLOCK_SIZE,
+    )
+    forward_context = ForwardContext(
+        no_compile_layers={},
+        attn_metadata={layer_name: metadata},
+        slot_mapping={},
+    )
+    monkeypatch.setenv("VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS", "1")
+    _skip_without_q8kv4_prefill(16 * num_kv_heads, num_kv_heads)
+    with override_forward_context(forward_context):
+        # 8 Q heads per KV head decode as they are (and prefill padded).
+        unpadded = MiniMaxM3SparseMSANvfp4Impl(num_heads=8 * num_kv_heads, **common)
+        assert not unpadded.decode_pad_heads
+        expected = unpadded.forward(
+            layer,
+            query8.view(num_rows, -1),
+            kv_cache,
+            torch.zeros(
+                num_rows,
+                8 * num_kv_heads * HEAD_DIM,
+                dtype=torch.bfloat16,
+                device="cuda",
+            ),
+        )
+        padded = MiniMaxM3SparseMSANvfp4Impl(num_heads=4 * num_kv_heads, **common)
+        assert padded.decode_pad_heads
+        assert padded.decode_num_heads == 8 * num_kv_heads
+        assert not padded.supports_mxfp8_output
+        for half in (slice(0, 4), slice(4, 8)):
+            output = torch.full(
+                (num_rows + 2, 4 * num_kv_heads * HEAD_DIM),
+                float("nan"),
+                dtype=torch.bfloat16,
+                device="cuda",
+            )
+            query = torch.zeros(
+                num_rows + 2,
+                num_kv_heads,
+                4,
+                HEAD_DIM,
+                dtype=torch.float8_e4m3fn,
+                device="cuda",
+            )
+            query[:num_rows] = query8[:, :, half]
+            padded.forward(layer, query.view(num_rows + 2, -1), kv_cache, output)
+            current_platform.synchronize()
+            want = expected.view(num_rows, num_kv_heads, 8, HEAD_DIM)[:, :, half]
+            actual = output[:num_rows].view(num_rows, num_kv_heads, 4, HEAD_DIM)
+            assert torch.equal(actual.view(torch.int16), want.view(torch.int16))
+            assert output[num_rows:].isnan().all()
 
 
 @pytest.mark.parametrize("chunk_tokens", [100, 256])

@@ -56,15 +56,18 @@ def _msa_prebuild_kwargs(
 
     spec_config = vllm_config.speculative_config
     num_spec = spec_config.num_speculative_tokens if spec_config is not None else 0
+    # The Q heads the decode runs: the padded decode's with
+    # VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS below 8 per KV head (e.g. TP16).
+    decode_heads = getattr(msa, "decode_num_heads", module.num_heads)
     q8kv4_decode = attention and uses_q8kv4_decode(
         kv_cache_dtype=module.kv_cache_dtype,
-        num_q_heads=module.num_heads,
+        num_q_heads=decode_heads,
         num_kv_heads=module.num_kv_heads,
     )
     kwargs: dict[str, Any] = dict(
         kv_cache_dtype=module.kv_cache_dtype if attention else "auto",
         index_cache_dtype=index_cache_dtype,
-        num_q_heads=module.num_heads,
+        num_q_heads=decode_heads,
         num_kv_heads=module.num_kv_heads,
         topk=impl.topk_blocks,
         decode_query_lens=range(1, num_spec + 2),
@@ -88,7 +91,8 @@ def _split_padded_prefill_kwargs(
 ) -> dict[str, Any] | None:
     """With a padded Q8KV4 prefill (VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS), the
     prefill kernels run at the padded head count while decode runs at the
-    layer's: move the prefill out of `kwargs` into the returned warmup call."""
+    layer's (or, below 8 per KV head, at the padded decode's 8): move the
+    prefill out of `kwargs` into the returned warmup call."""
     prefill_heads = getattr(module.impl, "prefill_num_heads", module.num_heads)
     if not kwargs["sparse_prefill"] or prefill_heads == kwargs["num_q_heads"]:
         return None
