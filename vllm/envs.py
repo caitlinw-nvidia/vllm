@@ -422,6 +422,7 @@ if TYPE_CHECKING:
     VLLM_USE_SIMPLE_KV_OFFLOAD: bool = False
     VLLM_USE_SPINLOOP_EXT: bool = False
     VLLM_SKIP_VERSION_SUFFIX: bool = False
+    VLLM_W16_NVRTC_LIB: str | None = None
 
 
 def get_default_cache_root():
@@ -2836,6 +2837,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_REQUEST_BODY_LOG_LEVEL": lambda: os.getenv(
         "VLLM_REQUEST_BODY_LOG_LEVEL", "DEBUG"
     ).upper(),
+    # The NVRTC library (a path, or a name dlopen resolves) that compiles the
+    # MiniMax-M3.1 TP16 (W16) specialized decode kernels, which need NVRTC 13.4
+    # or newer. If unset, the one cuda.bindings loads is used, or, when that
+    # one is older, the CUDA toolkit's (CUDA_HOME, CUDA_PATH or /usr/local/cuda).
+    "VLLM_W16_NVRTC_LIB": lambda: os.environ.get("VLLM_W16_NVRTC_LIB", None),
 }
 
 
@@ -3048,6 +3054,8 @@ def compile_factors() -> dict[str, object]:
         "VLLM_REQUEST_BODY_LOG_LEVEL",
         # Where Engram host tables live; the GPU views and graphs are the same.
         "VLLM_ROCM_ENGRAM_HIP_VMM",
+        # Which NVRTC compiles the MiniMax-M3.1 W16 kernels, outside any graph.
+        "VLLM_W16_NVRTC_LIB",
     }
 
     from vllm.config.utils import normalize_value

@@ -1646,6 +1646,12 @@ package_data = {
         "models/inkling2/nvidia/ops/*.cu",
         # MiniMax-M3.1 PDL router top-k, JIT-built at first use
         "models/minimax_m3/nvidia/ops/csrc/*.cu",
+        # MiniMax-M3.1 W16 decode kernels, compiled with NVRTC at warm-up
+        "models/minimax_m3/nvidia/specialized_decode/kernels/w16/kernels.json",
+        "models/minimax_m3/nvidia/specialized_decode/kernels/w16/*/*.cu",
+        "models/minimax_m3/nvidia/specialized_decode/kernels/w16/*.h",
+        "models/minimax_m3/nvidia/specialized_decode/kernels/w16/*/*.h",
+        "models/minimax_m3/nvidia/specialized_decode/kernels/w16/shim/*",
         # Built-in multimodal chat template fallbacks (registry.py)
         "transformers_utils/chat_templates/*.jinja",
         # numa_utils.py execs NUMA-bound workers through this wrapper (default
