@@ -8,7 +8,8 @@ the final norm and the DSpark aux hidden states of a FULL-graph decode step, as
 NVIDIA's low-latency MiniMax-M3 TP16 decode kernels (`kernels/w16`, see its
 `README.md`) on vLLM's own paged NVFP4 KV and index-K caches. The embedding
 before it and the DSpark drafter after it stay vLLM's own, and so do the LM
-head, the logits gather and the samplers.
+head, the logits gather and the samplers, except on the steps the in-graph
+verify serves (below).
 
 Step
 ----
@@ -104,6 +105,33 @@ anywhere W16 stays off on every rank and the stock layers run. The mailboxes
 are self-clearing and statically rotated (`_buffers.ExchangeSchedule`) and the
 epoch advances once per replay, so every rank must replay the same graphs the
 same number of times; nothing here launches a W16 kernel eagerly.
+
+In-graph verify
+---------------
+The step also verifies its drafts on the device, as the original W16 step does
+after its layers: the original LM head (`lm_head/lm_head`, this rank's 12,504-row
+vocabulary shard), token sampler (`sampler/token_sampler`: vLLM's exact top-p
+over the full vocabulary, one exchange per row through the arena's `sampler`
+slice) and cycle commit (`control/cycle_control`: vLLM's synthetic or greedy
+acceptance). The program becomes
+
+    verify_drafts, step start, input norm, the 60 layers, LM head,
+    token sample, cycle commit, verify outputs
+
+(`kernels/w16/step/verify.py`: the drafts of the step's input rows 1..3 into
+the token log; the commit's result in vLLM's SamplerOutput words, one packed
+int32 buffer). The model state (`runtime/w16_verify.py`) then skips vLLM's
+LM head, top-p sampler and rejection sampler for the steps it serves and hands
+vLLM the packed result; a step it cannot serve keeps vLLM's samplers, and
+vLLM's DSpark drafter runs after either. The verify is its own collective,
+fail-closed build phase after the others: if it fails anywhere it is off on
+every rank ("MiniMax-M3.1 W16 verify off"), and W16 runs the layers as
+without it. Whether to build it is agreed first (one all-reduce on every
+rank, `_verify_agreed`), since the model state withdraws it, before the
+build, from deployments it cannot serve (`w16_verify.deployment_problem`). It
+needs one decode slot (`--max-num-seqs 1`, the request's sampling state is
+slot 0) and the step's input ids, which the model's forward binds before
+`plan` (`bind_input_ids`).
 """
 
 from __future__ import annotations
@@ -188,7 +216,21 @@ PDL_WINDOW = 3
 #: The epoch word's extern name (`words.token_sample.state`, word 0).
 EPOCH = "words.token_sample.state"
 #: The per-capture externs (besides each layer's `layers.<L>.kv` / `.index_k`).
-STEP_EXTERNS = ("positions", "hidden_states", "block_table")
+STEP_EXTERNS = ("positions", "hidden_states", "block_table", "input_ids")
+#: The in-graph verify's own sampler state (launch counter, CTA arrivals): not
+#: the shared epoch, which the step start advances.
+VERIFY_STATE = "words.token_sample.verify_state"
+#: Slack of the token and argmax logs past the longest position: the commit
+#: traps at `p >= capacity - ROWS`.
+LOG_SLACK = 16
+
+
+def conditional_rates(rates: Sequence[float]) -> list[float]:
+    """The per-position conditional synthetic acceptance rates of vLLM
+    (`rejection_sampler.unconditional_to_conditional_rates`: `c_i = p_i /
+    p_{i-1}`, 0 after a zero), which the cycle commit's synthetic mode reads."""
+    previous = [1.0, *rates[:-1]]
+    return [p / q if q > 0.0 else 0.0 for p, q in zip(rates, previous)]
 
 
 class KernelId(NamedTuple):
@@ -211,6 +253,14 @@ DOWN = KernelId("gemv/mxfp8_gemv_n6144_k768", "mm3.mxfp8_gemv.staged")
 EXPERTS = KernelId("moe/experts", "mm3c.moe_ffn_q_row")
 ALLREDUCE = KernelId("allreduce/lamport", "mm3.allreduce_gemma")
 ALLREDUCE_MOE = KernelId("allreduce/lamport", "mm3.allreduce_moe_gemma")
+#: The in-graph verify's launches.
+VERIFY_DRAFTS = KernelId("step/verify_drafts", "w16.verify_drafts")
+LM_HEAD = KernelId("lm_head/lm_head", "mm3.lm_head_logits")
+TOKEN_SAMPLE = KernelId("sampler/token_sampler", "mm3.token_sample")
+CYCLE_COMMIT = KernelId("control/cycle_control", "mm3.cycle_commit")
+VERIFY_OUTPUTS = KernelId("step/verify_outputs", "w16.verify_outputs")
+#: The verify's `kernels.json` builds (the glue builds are `step/verify.py`'s).
+VERIFY_BUILDS = (LM_HEAD.build, TOKEN_SAMPLE.build, CYCLE_COMMIT.build)
 #: The `kernels.json` builds of the layer launches (the step kernels' builds are
 #: `kernels/w16/step/host.py`'s).
 BUILDS = tuple(
@@ -298,10 +348,60 @@ class W16Step(NamedTuple):
     rows: int
     caches: W16Caches
     executor: W16Decode
+    #: int32 [>= rows]: the step's token ids (vLLM's persistent input buffer),
+    #: bound only when the step verifies in the graph.
+    input_ids: torch.Tensor | None = None
 
     def run(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> DecodeOutput:
         """The backbone's output after its embedding."""
         return self.executor.run(self, hidden_states, positions)
+
+
+@dataclass(eq=False)
+class W16Verify:
+    """The in-graph verify of one rank (module docstring): its launchers, the
+    decode state they advance and their results, all allocated once at build
+    (fixed addresses under capture)."""
+
+    drafts: Any  # step.verify.VerifyDrafts
+    lm_head: Any  # lm_head.host.LmHeadLogits
+    sampler: Any  # sampler.host.TokenSample
+    commit: Any  # control.host.CycleCommit
+    outputs: Any  # step.verify.VerifyOutputs
+    #: State: int32 [capacity] logs, the sampling words [8] (host-written per
+    #: request, `write_sampling`), the sampler's own state [2], fp32
+    #: conditional acceptance rates [ROWS - 1], int32 counters [16].
+    token_log: torch.Tensor
+    argmax_log: torch.Tensor
+    sampling: torch.Tensor
+    state: torch.Tensor
+    accept_rates: torch.Tensor
+    counters: torch.Tensor
+    #: Results: fp32 logits [ROWS, 12512], int32 rowstats [ROWS, 8], draft_in
+    #: [ROWS], sel [1], pos1..pos3 [16], and the packed SamplerOutput words.
+    logits: torch.Tensor
+    rowstats: torch.Tensor
+    draft_in: torch.Tensor
+    sel: torch.Tensor
+    pos1: torch.Tensor
+    pos2: torch.Tensor
+    pos3: torch.Tensor
+    packed: torch.Tensor
+    #: Synthetic acceptance (vLLM's `rejection_sample_method` "synthetic"),
+    #: else real (greedy argmax match; sampled `u < p(draft)`).
+    synthetic: bool
+
+    def externs(self) -> dict[str, torch.Tensor]:
+        """The verify's state and weights by extern name."""
+        return {
+            "token_log": self.token_log,
+            "argmax_log": self.argmax_log,
+            "sampling": self.sampling,
+            VERIFY_STATE: self.state,
+            "accept_rates": self.accept_rates,
+            "counters": self.counters,
+            "lm_head": self.lm_head.w,
+        }
 
 
 # ----------------------------------------------------------------------------- weights
@@ -870,6 +970,39 @@ def _issue_allreduce_moe(
     )
 
 
+def _issue_verify_drafts(verify: W16Verify, arg: Resolve, out) -> None:
+    verify.drafts.launch(arg("positions"), arg("input_ids"), _stream())
+
+
+def _issue_lm_head(verify: W16Verify, arg: Resolve, out) -> None:
+    verify.lm_head(normed=arg("normed"), logits=out["logits"])
+
+
+def _issue_token_sample(verify: W16Verify, arg: Resolve, out) -> None:
+    verify.sampler(
+        logits=arg("logits"),
+        control=arg("control"),
+        token_log=arg("token_log"),
+        sampling=arg("sampling"),
+        rowstats=out["rowstats"],
+    )
+
+
+def _issue_cycle_commit(verify: W16Verify, arg: Resolve, out) -> None:
+    verify.commit(
+        rowstats=arg("rowstats"),
+        draft_in=out["draft_in"],
+        sel=out["sel"],
+        pos1=out["pos1"],
+        pos2=out["pos2"],
+        pos3=out["pos3"],
+    )
+
+
+def _issue_verify_outputs(verify: W16Verify, arg: Resolve, out) -> None:
+    verify.outputs.launch(arg("draft_in"), arg("sel"), out["packed"], _stream())
+
+
 # ----------------------------------------------------------------------------- executor
 def _tp_group():
     from vllm.distributed import get_tp_group
@@ -896,7 +1029,8 @@ class W16Decode:
     ) -> None:
         self.backbone = backbone
         self.config = config
-        # vLLM's LM head, which runs after the step.
+        # vLLM's LM head: the in-graph verify packs this rank's vocabulary shard of
+        # it, and vLLM runs it after the steps the verify does not serve.
         self.lm_head = lm_head
         self.max_rows = ROWS
         self.ready = False
@@ -917,6 +1051,15 @@ class W16Decode:
         self._inputs: list[tuple[int, str]] = []
         self._final = -1
         self._refusals: set[str] = set()
+        # The in-graph verify (module docstring): requested unless the model state
+        # withdraws it before the build, built and agreed on every rank (`verify`),
+        # and whether the last FULL capture of a W16 step included it.
+        self.verify_requested = True
+        self.verify = False
+        self.verify_captured = False
+        self.verify_state: W16Verify | None = None
+        self._input_ids: torch.Tensor | None = None
+        self._verify_mode: tuple[bool, list[float]] = (False, [0.0] * (ROWS - 1))
         self._rope: torch.Tensor | None = None
         layers = [
             backbone.layers[i] for i in range(backbone.start_layer, backbone.end_layer)
@@ -981,6 +1124,8 @@ class W16Decode:
                 )
                 self._release()
                 return False
+        if self._verify_agreed():
+            self.verify = self._build_verify(vllm_config)
         logger.info(
             "MiniMax-M3.1 W16 decode on: TP16 FULL-graph decode steps of one "
             "request of %d rows, %d kernel launches a step, %d KV pages a request.",
@@ -989,6 +1134,211 @@ class W16Decode:
             self.pages,
         )
         return True
+
+    def _verify_agreed(self) -> bool:
+        """Whether every rank requests the in-graph verify, agreed on every
+        rank once the layers' build did. Only ranks that request it would
+        enter the verify's collective phases, and each rank's model state
+        decides on its own whether to withdraw it: one all-reduce (MIN of the
+        request and of its negation) settles it first, and ranks that differ
+        all run W16 without the verify."""
+        asked = bool(self.verify_requested)
+        every, none = self._min_over_ranks(asked, not asked)
+        if every:
+            return True
+        if not none:
+            logger.warning(
+                "MiniMax-M3.1 W16 verify off: the request differs across ranks "
+                "(here %s); vLLM samples the W16 steps.",
+                "on" if asked else "off",
+            )
+        self.verify_requested = False
+        return False
+
+    def _build_verify(self, vllm_config: VllmConfig) -> bool:
+        """The in-graph verify's phases, after the layers' build agreed on every
+        rank: collective and fail closed like `_build`, but a failure only turns
+        the verify off (every rank keeps the program without it)."""
+        kept = (self.program, self.externs, self._inputs, self._final)
+        phases: tuple[tuple[str, Callable[[], None]], ...] = (
+            ("the check", functools.partial(self._check_verify, vllm_config)),
+            ("the NVRTC compiles", self._compile_verify),
+            ("the buffers, weights and launchers", self._bind_verify),
+        )
+        for what, phase in phases:
+            try:
+                phase()
+                ok = True
+            except Exception:
+                logger.exception("MiniMax-M3.1 W16 verify: %s failed", what)
+                ok = False
+            if not self._all_ranks(ok):
+                logger.warning(
+                    "MiniMax-M3.1 W16 verify off: %s failed on some rank; vLLM "
+                    "samples the W16 steps.",
+                    what,
+                )
+                self.program, self.externs, self._inputs, self._final = kept
+                self.verify_state = None
+                return False
+        verify = self.verify_state
+        assert verify is not None
+        logger.info(
+            "MiniMax-M3.1 W16 verify on: the W16 steps run the LM head, token "
+            "sampler and cycle commit in the graph (%s acceptance), %d kernel "
+            "launches a step; vLLM's LM head, top-p and rejection samplers skip "
+            "the steps they serve.",
+            "synthetic" if verify.synthetic else "real",
+            len(self.program),
+        )
+        return True
+
+    def _check_verify(self, vllm_config: VllmConfig) -> None:
+        """Verify phase 0 (local): one decode slot, DSpark's acceptance mode
+        and rates, the vocabulary the sampler is built for, the LM head."""
+        from ..kernels.w16.sampler.host import VOCAB_VALID
+
+        if int(vllm_config.scheduler_config.max_num_seqs) != 1:
+            raise RuntimeError(
+                "the in-graph verify reads slot 0's sampling state: it needs "
+                "--max-num-seqs 1"
+            )
+        spec = vllm_config.speculative_config
+        synthetic = getattr(spec, "rejection_sample_method", None) == "synthetic"
+        rates = [0.0] * (ROWS - 1)
+        if synthetic:
+            given = list(getattr(spec, "synthetic_acceptance_rates", None) or [])
+            if len(given) != ROWS - 1 or not all(0.0 <= r <= 1.0 for r in given):
+                raise RuntimeError(f"synthetic acceptance rates {given}")
+            rates = conditional_rates(given)
+        vocab = int(vllm_config.model_config.get_vocab_size())
+        if vocab != WORLD * VOCAB_VALID:
+            raise RuntimeError(
+                f"vocabulary {vocab}: the token sampler is built for "
+                f"{WORLD} x {VOCAB_VALID}"
+            )
+        weight = getattr(self.lm_head, "weight", None)
+        if (
+            not isinstance(weight, torch.Tensor)
+            or weight.dtype != torch.bfloat16
+            or tuple(weight.shape) not in ((VOCAB_VALID, HIDDEN), (vocab, HIDDEN))
+            or getattr(self.lm_head, "bias", None) is not None
+        ):
+            raise RuntimeError("the LM head is not a bias-free BF16 vocabulary shard")
+        self._verify_mode = (synthetic, rates)
+
+    def _compile_verify(self) -> None:
+        """Verify phase 1 (local): NVRTC compiles of the verify's kernels."""
+        from ..kernels.w16 import _launch
+        from ..kernels.w16.step import host as step
+        from ..kernels.w16.step import verify as glue
+
+        for build in VERIFY_BUILDS:
+            _launch.cubin(build)
+        for glue_build in glue.BUILDS:
+            step.cubin(glue_build)
+
+    def _bind_verify(self) -> None:
+        """Verify phase 2 (local): the verify's state, results, LM-head shard
+        (a copy, about 154 MB) and launchers (kernels loaded), then the step's
+        program with the verify."""
+        from ..kernels.w16.control.host import CycleCommit, sampling_words
+        from ..kernels.w16.lm_head.host import LmHeadLogits
+        from ..kernels.w16.lm_head.weights import lm_head_weight
+        from ..kernels.w16.sampler.host import (
+            ROWSTATS_WORDS,
+            STATE_WORDS,
+            VOCAB_PADDED,
+            VOCAB_VALID,
+            TokenSample,
+        )
+        from ..kernels.w16.step.verify import PACKED_WORDS, VerifyDrafts, VerifyOutputs
+
+        assert self._buffers is not None and self._kernels is not None
+        assert self._device is not None
+        synthetic, rates = self._verify_mode
+        device = self._device
+        capacity = self.pages * PAGE + LOG_SLACK
+
+        def zeros(*shape: int, dtype: torch.dtype = torch.int32) -> torch.Tensor:
+            return torch.zeros(shape, dtype=dtype, device=device)
+
+        token_log, argmax_log = zeros(capacity), zeros(capacity)
+        # Greedy until the first request writes its own words (`write_sampling`).
+        sampling = torch.tensor(
+            sampling_words(0.0, 1.0, 0, synthetic), dtype=torch.int32, device=device
+        )
+        state = zeros(STATE_WORDS)
+        accept_rates = torch.tensor(rates, dtype=torch.float32, device=device)
+        counters = zeros(16)
+        control = self._buffers.state[_buffers.CONTROL.name]
+        lm_head = LmHeadLogits(
+            lm_head_weight(self.lm_head, self.rank, VOCAB_VALID, VOCAB_PADDED)
+        )
+        verify = W16Verify(
+            drafts=VerifyDrafts(token_log).load(),
+            lm_head=lm_head,
+            sampler=TokenSample(
+                self._buffers.peers(GRAPH, _buffers.SAMPLER.name), self.rank, state
+            ).load(),
+            commit=CycleCommit(
+                control, token_log, argmax_log, sampling, accept_rates, counters
+            ).load(),
+            outputs=VerifyOutputs().load(),
+            token_log=token_log,
+            argmax_log=argmax_log,
+            sampling=sampling,
+            state=state,
+            accept_rates=accept_rates,
+            counters=counters,
+            logits=zeros(ROWS, VOCAB_PADDED, dtype=torch.float32),
+            rowstats=zeros(ROWS, ROWSTATS_WORDS),
+            draft_in=zeros(ROWS),
+            sel=zeros(1),
+            pos1=zeros(16),
+            pos2=zeros(16),
+            pos3=zeros(16),
+            packed=zeros(PACKED_WORDS),
+            synthetic=synthetic,
+        )
+        _ = lm_head._kernel.function
+        self._assemble(
+            self._kernels,
+            self._buffers,
+            self._rope,
+            self.pages,
+            self.rank,
+            device,
+            verify=verify,
+        )
+
+    # -- the in-graph verify's host side ----------------------------------------
+    def bind_input_ids(self, input_ids: torch.Tensor | None) -> None:
+        """The step's token ids, as the model's forward has them (vLLM's
+        persistent input buffer under capture): the verify reads the drafts
+        from rows 1..3. Called before every `plan`; read only by a capture."""
+        self._input_ids = input_ids
+
+    def write_sampling(self, words: Sequence[int]) -> None:
+        """Replace the verify's sampling words (`control.host.sampling_words`)
+        in stream order, so every later replay reads them (once per request)."""
+        verify = self.verify_state
+        if verify is None:
+            raise RuntimeError("the W16 verify is off")
+        source = torch.tensor(list(words), dtype=torch.int32)
+        if tuple(source.shape) != tuple(verify.sampling.shape):
+            raise ValueError(f"{source.shape[0]} sampling words, expected 8")
+        if verify.sampling.is_cuda:
+            source = source.pin_memory()
+        verify.sampling.copy_(source, non_blocking=True)
+
+    def verify_outputs(self) -> torch.Tensor:
+        """The packed SamplerOutput words the last W16 replay wrote
+        (`step.verify.unpack` reads a copy of them)."""
+        verify = self.verify_state
+        if verify is None:
+            raise RuntimeError("the W16 verify is off")
+        return verify.packed
 
     def _all_ranks(self, ok: bool) -> bool:
         """MIN over the TP group of one flag."""
@@ -1142,6 +1492,7 @@ class W16Decode:
     def _release(self) -> None:
         """Drop everything the build made (after a failure on some rank)."""
         self.ready = False
+        self.verify, self.verify_state, self.verify_captured = False, None, False
         self.program, self.externs = [], {}
         self._kernels, self._inputs = None, []
         self._final = -1
@@ -1159,9 +1510,11 @@ class W16Decode:
         pages: int,
         rank: int,
         device: torch.device | str,
+        verify: W16Verify | None = None,
     ) -> None:
         """Bind the launchers, state and activation buffers into the step's
-        launch sequence (`program`) and check its activation plan."""
+        launch sequence (`program`) and check its activation plan; with
+        `verify`, the in-graph verify's launches too (module docstring)."""
         from ..kernels.w16.glue.weights import check_rope_table
 
         layer_ids = [lk.weights.layer_id for lk in kernels.layers]
@@ -1200,9 +1553,14 @@ class W16Decode:
             externs[f"layers.{layer_id}.attn_arrivals"] = state[
                 _buffers.ATTN_ARRIVALS.name
             ][layer_id]
+        if verify is not None:
+            externs.update(verify.externs())
         self._kernels, self._buffers = kernels, buffers
         self.externs = externs
-        self.program = self._emit(kernels, state, sets, out, aux_inputs, rank)
+        self.program = self._emit(
+            kernels, state, sets, out, aux_inputs, rank, verify=verify
+        )
+        self.verify_state = verify
         step_names = {*STEP_EXTERNS}
         for layer_id in range(LAYERS):
             step_names.update((f"layers.{layer_id}.kv", f"layers.{layer_id}.index_k"))
@@ -1230,10 +1588,13 @@ class W16Decode:
         out: dict[str, torch.Tensor],
         aux_inputs: Mapping[int, torch.Tensor],
         rank: int,
+        verify: W16Verify | None = None,
     ) -> list[W16Launch]:
         """The step's launches: the step start, the input norm, then every
         layer's launches. Layer `L`'s input is in set `L % 2`, its residual in
-        `aux_inputs[L]` if `L` is an aux layer."""
+        `aux_inputs[L]` if `L` is an aux layer. With `verify`, the drafts'
+        scatter comes first and the LM head, token sample, cycle commit and
+        the output packing last."""
         program: list[W16Launch] = []
         head = rank // (WORLD // KV_HEADS)
         # 120 exchanges a replay: they end on buffer 1, the next replay starts on 0.
@@ -1253,6 +1614,20 @@ class W16Decode:
             )
             return len(program) - 1
 
+        if verify is not None:
+            # First: the token sampler reads the drafts before its grid wait.
+            add(
+                VERIFY_DRAFTS,
+                None,
+                {"capacity": int(verify.token_log.shape[0])},
+                {
+                    "positions": Extern("positions"),
+                    "input_ids": Extern("input_ids"),
+                    "token_log": Extern("token_log"),
+                },
+                {},
+                functools.partial(_issue_verify_drafts, verify),
+            )
         add(
             STEP_START,
             None,
@@ -1487,6 +1862,67 @@ class W16Decode:
                 )
             residual = "residual_out"
         self._final = source
+        if verify is not None:
+            final = source
+            lm_head = add(
+                LM_HEAD,
+                None,
+                {"vocab_valid": int(verify.lm_head.plan.vocab_valid)},
+                {"normed": FromLaunch(final, "normed"), "w": Extern("lm_head")},
+                {"logits": verify.logits},
+                functools.partial(_issue_lm_head, verify),
+            )
+            sample = add(
+                TOKEN_SAMPLE,
+                None,
+                {
+                    "rank": rank,
+                    "vocab_valid": int(verify.lm_head.plan.vocab_valid),
+                    "candidates": _buffers.SAMPLER_CANDIDATES,
+                },
+                {
+                    "logits": FromLaunch(lm_head, "logits"),
+                    "control": Extern("control"),
+                    "token_log": Extern("token_log"),
+                    "sampling": Extern("sampling"),
+                    "state": Extern(VERIFY_STATE),
+                },
+                {"rowstats": verify.rowstats},
+                functools.partial(_issue_token_sample, verify),
+            )
+            commit = add(
+                CYCLE_COMMIT,
+                None,
+                {},
+                {
+                    "rowstats": FromLaunch(sample, "rowstats"),
+                    "control": Extern("control"),
+                    "token_log": Extern("token_log"),
+                    "argmax_log": Extern("argmax_log"),
+                    "sampling": Extern("sampling"),
+                    "accept_rates": Extern("accept_rates"),
+                    "counters": Extern("counters"),
+                },
+                {
+                    "draft_in": verify.draft_in,
+                    "sel": verify.sel,
+                    "pos1": verify.pos1,
+                    "pos2": verify.pos2,
+                    "pos3": verify.pos3,
+                },
+                functools.partial(_issue_cycle_commit, verify),
+            )
+            add(
+                VERIFY_OUTPUTS,
+                None,
+                {},
+                {
+                    "draft_in": FromLaunch(commit, "draft_in"),
+                    "sel": FromLaunch(commit, "sel"),
+                },
+                {"packed": verify.packed},
+                functools.partial(_issue_verify_outputs, verify),
+            )
         return program
 
     def aux_taps(self, layers: Iterable[int]) -> list[AuxTap]:
@@ -1494,8 +1930,9 @@ class W16Decode:
         from, in the stock forward's order: layer `k`'s is the residual stream
         entering it (`k` = 0: the embedding), the end layer's the residual after
         the last layer; other ids have none. A clone is taken after the step's
-        last launch if no launch after its producer writes the buffer (the aux
-        layers the build saw), else right after the producer."""
+        last launch (the in-graph verify's included) if no launch after its
+        producer writes the buffer (the aux layers the build saw), else right
+        after the producer."""
         taps: list[AuxTap] = []
         last = len(self.program) - 1
         for k in sorted(set(int(i) for i in layers)):
@@ -1538,10 +1975,19 @@ class W16Decode:
             or not captures_pure_decode(self._prefixes)
         ):
             return None
+        # The FULL graph of a pure ROWS-row decode step, which the runner replays:
+        # whether it verifies in the graph is known once it is a W16 step.
+        self.verify_captured = False
         metadata = get_forward_context().attn_metadata
         if not self._one_request(metadata):
             return None
         caches = self._bind_caches(metadata)
+        input_ids = None
+        if not isinstance(caches, str) and self.verify:
+            input_ids = self._input_ids
+            problem = _input_ids_problem(input_ids, positions)
+            if problem:
+                caches = f"the in-graph verify has no step token ids: {problem}"
         if isinstance(caches, str):
             if caches not in self._refusals:
                 self._refusals.add(caches)
@@ -1551,7 +1997,8 @@ class W16Decode:
                     caches,
                 )
             return None
-        return W16Step(rows=ROWS, caches=caches, executor=self)
+        self.verify_captured = self.verify
+        return W16Step(rows=ROWS, caches=caches, executor=self, input_ids=input_ids)
 
     def _one_request(self, metadata: Mapping[str, Any]) -> bool:
         """Whether the step is one request of `ROWS` rows (host fields that
@@ -1652,6 +2099,8 @@ class W16Decode:
             "hidden_states": x,
             "block_table": caches.table,
         }
+        if step.input_ids is not None:
+            step_externs["input_ids"] = step.input_ids
         for layer_id, (kv, index_k) in enumerate(zip(caches.kv, caches.index_k)):
             step_externs[f"layers.{layer_id}.kv"] = kv
             step_externs[f"layers.{layer_id}.index_k"] = index_k
@@ -1682,6 +2131,23 @@ class W16Decode:
         if src.name in step_externs:
             return step_externs[src.name]
         return self.externs[src.name]
+
+
+def _input_ids_problem(input_ids: Any, positions: torch.Tensor) -> str | None:
+    """Why `input_ids` cannot be the in-graph verify's step token ids, or None:
+    vLLM's int32 [rows] input buffer, on the positions' device."""
+    if not isinstance(input_ids, torch.Tensor):
+        return "the model's forward bound none (bind_input_ids)"
+    if (
+        input_ids.dtype != torch.int32
+        or input_ids.dim() != 1
+        or input_ids.shape[0] < ROWS
+        or not input_ids.is_contiguous()
+    ):
+        return f"{input_ids.dtype} {tuple(input_ids.shape)}, not int32 [{ROWS}]"
+    if input_ids.device != positions.device:
+        return f"on {input_ids.device}, the positions on {positions.device}"
+    return None
 
 
 def _plane_problem(t: Any, tail: tuple[int, ...], name: str) -> str | None:
@@ -1721,8 +2187,10 @@ __all__ = [
     "W16LayerKernels",
     "W16LayerWeights",
     "W16Step",
+    "W16Verify",
     "activation_buffers",
     "bind_kernels",
+    "conditional_rates",
     "max_active_clusters",
     "pack_weights",
     "plan_conflicts",

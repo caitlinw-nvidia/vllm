@@ -12,7 +12,8 @@ parallel size:
 - TP16 (four GB300 trays, the "W16" executor): NVIDIA's low-latency
   MiniMax-M3 TP16 decode kernels,
   compiled with NVRTC at startup, for decode steps of one request with 3
-  DSpark draft tokens.
+  DSpark draft tokens. It also verifies the drafts inside the CUDA graph (see
+  below).
 
 ## Enabling
 
@@ -69,6 +70,16 @@ TP16:
   `cuda.bindings` loads or, when that one is older, the CUDA toolkit's
   (`CUDA_HOME`, `CUDA_PATH` or `/usr/local/cuda`). Without one, the executor
   stays off on every rank (logged) and the stock decode runs.
+
+The TP16 in-graph verify runs the original LM head, top-p sampler and acceptance at
+the end of the step, in place of vLLM's LM head, sampler and rejection
+sampler. It needs `--max-num-seqs 1` and standard, block or synthetic
+rejection sampling, and no custom logits processors, masked token ids,
+sampling masks, watermarking or batch-sharded sampling; a deployment without
+these runs the W16 executor without it (logged at startup). It serves a step
+whose request uses temperature and top-p only (no top-k, min-p, penalties,
+logprobs or structured output), and with standard or block verification only
+greedy requests; vLLM samples every other step.
 
 ## Serving
 

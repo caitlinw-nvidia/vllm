@@ -2141,6 +2141,9 @@ class MiniMaxM3SparseForCausalLM(
         decode = self.specialized_decode
         if decode is None:
             return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
+        if getattr(decode, "verify", False):
+            # The W16 in-graph verify reads the step's drafts from its token ids.
+            decode.bind_input_ids(input_ids)
         step = decode.plan(positions, intermediate_tensors)
         return self.model(
             input_ids,

@@ -40,6 +40,7 @@ from importlib.metadata import distribution
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -105,6 +106,20 @@ class _DefaultModelState:
         self.vllm_config = vllm_config
         self.device = device
         self.stock_calls: list[tuple] = []
+
+    def custom_sampler(self, sampler):
+        self.stock_calls.append(("custom_sampler", sampler))
+        return None
+
+    def add_request(self, req_index, new_req_data):
+        self.stock_calls.append(("add_request", req_index))
+
+    def apply_staged_writes(self):
+        self.stock_calls.append(("apply_staged_writes",))
+
+    def prepare_attn(self, *args, **kwargs):
+        self.stock_calls.append(("prepare_attn", args, kwargs))
+        return {"stock metadata": True}
 
     def compute_sample_logits(self, hidden_states):
         self.stock_calls.append(("compute_sample_logits", hidden_states))
@@ -227,6 +242,11 @@ def env():
             allreduce_host=load("kernels.w16.allreduce.host"),
             step_host=load("kernels.w16.step.host"),
             glue_weights=load("kernels.w16.glue.weights"),
+            step_verify=load("kernels.w16.step.verify"),
+            sampler_host=load("kernels.w16.sampler.host"),
+            control_host=load("kernels.w16.control.host"),
+            lm_head_host=load("kernels.w16.lm_head.host"),
+            verify_hooks=load("runtime.w16_verify"),
         )
     except BaseException:
         _drop_alias()
@@ -423,7 +443,9 @@ class World:
     recorded launch stands in for its kernel's writes: its results hold its
     index, negated in every other result (`_written`)."""
 
-    def __init__(self, env, monkeypatch, rank: int, aux=(4, 18, 32, 46, 60)):
+    def __init__(
+        self, env, monkeypatch, rank: int, aux=(4, 18, 32, 46, 60), verify=False
+    ):
         self.env, self.rank = env, rank
         self.records: list[SimpleNamespace] = []
         self.maps: dict[int, tuple] = {}
@@ -455,11 +477,20 @@ class World:
         self.kv, self.index_k = _caches()
         self.backbone = _backbone(self.kv, self.index_k, aux)
         self.executor = env.w16.W16Decode(self.backbone, _config(env), None)
+        self.verify = _verify(env, self.buffers, rank) if verify else None
         self.executor._assemble(
-            self.kernels, self.buffers, self.rope, PAGES, rank, "cpu"
+            self.kernels,
+            self.buffers,
+            self.rope,
+            PAGES,
+            rank,
+            "cpu",
+            verify=self.verify,
         )
         self.executor.ready = True
+        self.executor.verify = verify
         self.program = self.executor.program
+        self.input_ids = torch.arange(7, 11, dtype=torch.int32)
         self.table = torch.zeros(2, PAGES + 3, dtype=torch.int32)
         self.slots = torch.full((16,), -1, dtype=torch.int64)
         self.metadata = _metadata(self.backbone, self.table, self.slots)
@@ -556,6 +587,8 @@ class World:
             attn_metadata=self.metadata if metadata is None else metadata,
             cudagraph_runtime_mode=mode,
         )
+        if self.verify is not None:
+            self.executor.bind_input_ids(self.input_ids)
         try:
             return self.executor.plan(
                 self.positions if positions is None else positions, None
@@ -577,7 +610,10 @@ class World:
             "positions": self.positions,
             "hidden_states": self.hidden,
             "block_table": self.table[0, :PAGES],
+            "input_ids": self.input_ids,
         }
+        if self.verify is not None:
+            fixed.update(self.verify.externs())
         if src.name in fixed:
             return fixed[src.name]
         prefix, layer, plane = (src.name.split(".") + ["", ""])[:3]
@@ -757,6 +793,30 @@ def test_launch_order_check_catches_miswiring(env, monkeypatch):
 #: Parameter order of the hand-written kernels (their `host.py` docstrings).
 HAND_WRITTEN = {
     "mm3.mxfp8_gemv.staged": ("w_map", "s_map", "x", "w_scales", "y", "stage"),
+    # lm_head/lm_head.cu and control/cycle_control.cu (their host.py docstrings).
+    "mm3.lm_head_logits": (
+        "x",
+        "weight",
+        "logits",
+        "tiles_per_cta",
+        "stage_warps",
+        "stages",
+    ),
+    "mm3.cycle_commit": (
+        "rowstats",
+        "control",
+        "token_log",
+        "argmax_log",
+        "sampling",
+        "accept_rates",
+        "counters",
+        "draft_in",
+        "sel",
+        "pos1",
+        "pos2",
+        "pos3",
+        "capacity",
+    ),
     "mm3.swiglu_oai": ("gu", "h"),
     "mm3.allreduce_gemma": (
         "partial",
@@ -792,7 +852,8 @@ def _parameters(env, kernel) -> tuple[str, ...]:
     if kernel.entry in HAND_WRITTEN:
         return HAND_WRITTEN[kernel.entry]
     if kernel.build.startswith("step/"):
-        return {b.name: b for b in env.step_host.BUILDS}[kernel.build].parameters
+        builds = (*env.step_host.BUILDS, *env.step_verify.BUILDS)
+        return {b.name: b for b in builds}[kernel.build].parameters
     spec = env.nvrtc.KernelBuild(kernel.build).spec["launch"]
     return tuple(p["name"] for p in spec["parameters"])
 
@@ -817,6 +878,41 @@ def _expected(world, launch) -> dict[str, tuple]:
     k = launch.kernel
     if k == w16.STEP_START:
         return {n: arg(n) for n in ("positions", "control", "epoch")}
+    if k == w16.VERIFY_DRAFTS:
+        return {
+            "positions": arg("positions"),
+            "input_ids": arg("input_ids"),
+            "token_log": arg("token_log"),
+            "capacity": ("i32", world.verify.token_log.shape[0]),
+        }
+    if k == w16.LM_HEAD:
+        plan = world.verify.lm_head.plan
+        return {
+            "x": arg("normed"),
+            "weight": arg("w"),
+            "logits": out("logits"),
+            "tiles_per_cta": ("i32", plan.tiles_per_cta),
+            "stage_warps": ("i32", plan.stage_warps),
+            "stages": ("i32", plan.stages),
+        }
+    if k == w16.TOKEN_SAMPLE:
+        return {
+            "Logits": arg("logits"),
+            "Control": arg("control"),
+            "TokenLog": arg("token_log"),
+            "Sampling": arg("sampling"),
+            "State": arg("state"),
+            "RowStats": out("rowstats"),
+            "peer_rank": ("i32", rank),
+            "peers": ("u64s", b.peers("lo", "sampler")),
+        }
+    if k == w16.CYCLE_COMMIT:
+        expect = {n: arg(n) for n in HAND_WRITTEN["mm3.cycle_commit"][:7]}
+        expect.update({n: out(n) for n in ("draft_in", "sel", "pos1", "pos2", "pos3")})
+        expect["capacity"] = ("i32", world.verify.token_log.shape[0])
+        return expect
+    if k == w16.VERIFY_OUTPUTS:
+        return {"draft_in": arg("draft_in"), "sel": arg("sel"), "out": out("packed")}
     if k == w16.INPUT_NORM:
         return {
             "hidden": arg("hidden"),
@@ -1336,12 +1432,20 @@ PHASES = ("_check", "_allocate_peer_memory", "_compile", "_bind", "_check_reside
 def test_build_agrees_after_every_phase_and_fails_closed(env, monkeypatch, failure):
     """Every phase is followed by a MIN agreement over the TP group; a
     failure on this rank or another stops the build on every rank, before the
-    next phase, and W16 stays off (the stock layers run)."""
+    next phase, and W16 stays off (the stock layers run). A build that
+    passed agrees on the verify's request last (one all-reduce on every rank,
+    requested or not; here the model state withdrew it)."""
     kv, index_k = _caches()
     executor = env.w16.W16Decode(_backbone(kv, index_k), _config(env), None)
+    executor.verify_requested = False
     calls = []
     group = SimpleNamespace(rank_in_group=5, world_size=16)
     monkeypatch.setattr(env.w16, "_tp_group", lambda: group)
+    monkeypatch.setattr(
+        executor,
+        "_min_over_ranks",
+        lambda *flags: calls.append(f"request {flags}") or flags,
+    )
     for phase in PHASES:
 
         def run(*args, phase=phase):
@@ -1362,8 +1466,10 @@ def test_build_agrees_after_every_phase_and_fails_closed(env, monkeypatch, failu
     executor.warm_up(SimpleNamespace())
     executor.warm_up(SimpleNamespace())  # idempotent
     if failure is None:
-        assert executor.ready and not released
-        assert calls == [x for p in PHASES for x in (p, "agree True")]
+        assert executor.ready and not released and not executor.verify
+        assert calls == [x for p in PHASES for x in (p, "agree True")] + [
+            "request (False, True)"
+        ]
         return
     assert not executor.ready and released == [True]
     stop = PHASES.index("_compile" if failure == "another rank" else failure)
@@ -1685,7 +1791,7 @@ def test_tp4_selection_and_warm_up_are_unchanged(env, monkeypatch):
             lambda c, calls=calls: calls.append(("w16", c)),
             raising=False,
         )
-        vllm_config = SimpleNamespace(speculative_config=None)
+        vllm_config = _verify_deployment(speculative_config=None)
         model = SimpleNamespace(
             build_specialized_decode=lambda executor=executor: executor,
             lm_head=None,
@@ -1697,6 +1803,300 @@ def test_tp4_selection_and_warm_up_are_unchanged(env, monkeypatch):
         assert state.decode is executor
         want = ("stages", executor) if stage_warm_up else ("w16", vllm_config)
         assert calls == [want]
+
+
+# ------------------------------------------------------------------ in-graph verify
+def _verify(env, buffers, rank: int, synthetic: bool = True):
+    """One rank's in-graph verify (`W16Verify`) at the build's shapes on CPU
+    tensors, over the real launchers (their kernels recorded, never loaded)."""
+    i32 = torch.int32
+    capacity = PAGES * 128 + env.w16.LOG_SLACK
+
+    def zeros(*shape, dtype=i32):
+        return torch.zeros(shape, dtype=dtype)
+
+    token_log, argmax_log = zeros(capacity), zeros(capacity)
+    sampling = torch.tensor(
+        env.control_host.sampling_words(0.0, 1.0, 0, synthetic), dtype=i32
+    )
+    state = zeros(2)
+    rates = torch.tensor(env.w16.conditional_rates([1.0, 0.88, 0.0]))
+    counters = zeros(16)
+    head = env.lm_head_host.LmHeadLogits(torch.empty(12512, 6144, dtype=torch.bfloat16))
+    return env.w16.W16Verify(
+        drafts=env.step_verify.VerifyDrafts(token_log),
+        lm_head=head,
+        sampler=env.sampler_host.TokenSample(
+            buffers.peers("lo", "sampler"), rank, state
+        ),
+        commit=env.control_host.CycleCommit(
+            buffers.state["control"], token_log, argmax_log, sampling, rates, counters
+        ),
+        outputs=env.step_verify.VerifyOutputs(),
+        token_log=token_log,
+        argmax_log=argmax_log,
+        sampling=sampling,
+        state=state,
+        accept_rates=rates,
+        counters=counters,
+        logits=zeros(4, 12512, dtype=torch.float32),
+        rowstats=zeros(4, 8),
+        draft_in=zeros(4),
+        sel=zeros(1),
+        pos1=zeros(16),
+        pos2=zeros(16),
+        pos3=zeros(16),
+        packed=zeros(env.step_verify.PACKED_WORDS),
+        synthetic=synthetic,
+    )
+
+
+def test_verify_program_wraps_the_layers_with_the_verify(env, monkeypatch):
+    """With the in-graph verify the step is the drafts' scatter, the same
+    layer launches, then the original LM head, token sampler and cycle commit and the
+    output packing, wired through each other's results; the PDL plan stays
+    clean and the sampler's state is its own, not the shared epoch."""
+    w16 = env.w16
+    world = World(env, monkeypatch, rank=6, verify=True)
+    plain = World(env, monkeypatch, rank=6)
+    program, final = world.program, world.executor._final
+    assert len(program) == len(plain.program) + 5 == 313
+    assert program[0].kernel == w16.VERIFY_DRAFTS
+    assert [x.kernel for x in program[1:3]] == [w16.STEP_START, w16.INPUT_NORM]
+    assert [x.kernel for x in program[-4:]] == [
+        w16.LM_HEAD,
+        w16.TOKEN_SAMPLE,
+        w16.CYCLE_COMMIT,
+        w16.VERIFY_OUTPUTS,
+    ]
+    assert final == len(program) - 5 and program[final].kernel == w16.ALLREDUCE_MOE
+    # The layers are exactly the program without the verify, one launch later.
+    assert [(x.kernel, x.layer, dict(x.attrs)) for x in program[1:-4]] == [
+        (x.kernel, x.layer, dict(x.attrs)) for x in plain.program
+    ]
+    for ours, theirs in zip(program[1:-4], plain.program):
+        for name, src in ours.inputs.items():
+            other = theirs.inputs[name]
+            if isinstance(src, w16.FromLaunch):
+                assert src == w16.FromLaunch(other.launch + 1, other.result)
+            else:
+                assert src == other
+    head, sample, commit, outputs = program[-4:]
+    assert head.inputs == {
+        "normed": w16.FromLaunch(final, "normed"),
+        "w": w16.Extern("lm_head"),
+    }
+    assert sample.inputs["logits"] == w16.FromLaunch(head.index, "logits")
+    assert sample.inputs["state"] == w16.Extern(w16.VERIFY_STATE)
+    assert commit.inputs["rowstats"] == w16.FromLaunch(sample.index, "rowstats")
+    assert outputs.inputs == {
+        "draft_in": w16.FromLaunch(commit.index, "draft_in"),
+        "sel": w16.FromLaunch(commit.index, "sel"),
+    }
+    assert sample.attrs == {"rank": 6, "vocab_valid": 12504, "candidates": 256}
+    assert w16.plan_conflicts(program) == []
+    state = world.executor.externs[w16.VERIFY_STATE]
+    assert state is world.verify.state
+    assert state.data_ptr() != world.buffers.state["token_sample_state"].data_ptr()
+    # The sampler reads the token log and control word 0 before its grid wait:
+    # both are written by the step's first two launches.
+    writers = {"token_log": 0, "control": 1}
+    for name, index in writers.items():
+        assert sample.index - index > w16.PDL_WINDOW
+        assert name in program[index].inputs
+
+
+@pytest.mark.parametrize("rank", [13, 6])
+def test_verify_run_launches_every_kernel_parameter_as_planned(env, monkeypatch, rank):
+    """`run` issues the verify's launches through the real launchers with the
+    tensors, scalars and peer table the step names (and the layers' launches
+    as without the verify); the outputs and aux clones are unchanged."""
+    w16 = env.w16
+    world = World(env, monkeypatch, rank=rank, verify=True)
+    step, output = world.run()
+    assert step.input_ids is world.input_ids
+    program = world.program
+    assert len(world.records) == len(program) == 313
+    problems = []
+    for launch, record in zip(program, world.records):
+        build = getattr(record.handle, "build", None)
+        build = getattr(build, "name", build)
+        if build != launch.kernel.build:
+            problems.append(f"{launch.label}: launched {build}")
+            continue
+        if not record.pdl:
+            problems.append(f"{launch.label}: launched without PDL")
+        names = _parameters(env, launch.kernel)
+        expected = _expected(world, launch)
+        assert set(expected) == set(names), launch.label
+        if len(record.args) != len(names):
+            problems.append(f"{launch.label}: {len(record.args)} arguments")
+            continue
+        for name, arg in zip(names, record.args):
+            if _mismatch(world, arg, expected[name]):
+                problems.append(f"{launch.label}: parameter {name}")
+    assert problems == []
+    records = {x.kernel: r for x, r in zip(program, world.records)}
+    spec = env.nvrtc.KernelBuild("sampler/token_sampler").spec["launch"]
+    sample = records[w16.TOKEN_SAMPLE]
+    assert (sample.grid, sample.block, sample.smem) == (
+        4,
+        spec["block"][0],
+        spec["shared_memory_bytes"],
+    )
+    commit = records[w16.CYCLE_COMMIT]
+    assert (commit.grid, commit.block, commit.smem) == (1, 32, 0)
+    plan = world.verify.lm_head.plan
+    head = records[w16.LM_HEAD]
+    assert (head.grid, head.block, head.smem) == (plan.ctas, 544, plan.shared_bytes)
+    # The glue kernels run on the captured stream, like the step kernels.
+    assert world.records[0].stream is STREAM and world.records[-1].stream is STREAM
+    hidden, aux = output
+    assert hidden is program[world.executor._final].results["normed"]
+    assert len(aux) == 5
+    # Every aux clone is taken after the last launch, of its producer's buffer.
+    for tap in world.executor.aux_taps(world.backbone.aux_hidden_state_layers):
+        assert tap.after == len(program) - 1
+
+
+def test_verify_plan_needs_the_step_token_ids(env, monkeypatch, caplog):
+    """A capture whose forward bound no int32 token ids runs the stock layers
+    (and says why) rather than a verify without drafts; the capture that
+    serves decides `verify_captured`, eager and PIECEWISE forwards do not."""
+    world = World(env, monkeypatch, rank=2, verify=True)
+    executor = world.executor
+
+    def plan(input_ids, mode=CUDAGraphMode.FULL):
+        executor.bind_input_ids(input_ids)
+        FORWARD.context = SimpleNamespace(
+            attn_metadata=world.metadata, cudagraph_runtime_mode=mode
+        )
+        try:
+            return executor.plan(world.positions, None)
+        finally:
+            FORWARD.context = None
+
+    with caplog.at_level(logging.WARNING):
+        assert plan(None) is None
+    assert not executor.verify_captured
+    assert any("no step token ids" in r for r in executor._refusals)
+    assert plan(world.input_ids.long()) is None
+    step = plan(world.input_ids)
+    assert step is not None and step.input_ids is world.input_ids
+    assert executor.verify_captured
+    monkeypatch.setattr(env.w16, "_capturing", lambda: False)
+    assert plan(world.input_ids) is None
+    assert executor.verify_captured
+    # Without the verify, a step needs no token ids.
+    plain = World(env, monkeypatch, rank=2)
+    monkeypatch.setattr(env.w16, "_capturing", lambda: True)
+    plain.executor.bind_input_ids(None)
+    FORWARD.context = SimpleNamespace(
+        attn_metadata=plain.metadata, cudagraph_runtime_mode=CUDAGraphMode.FULL
+    )
+    try:
+        step = plain.executor.plan(plain.positions, None)
+    finally:
+        FORWARD.context = None
+    assert step is not None and step.input_ids is None
+    assert not plain.executor.verify_captured
+
+
+VERIFY_PHASES = ("_check_verify", "_compile_verify", "_bind_verify")
+
+
+@pytest.mark.parametrize("failure", [None, *VERIFY_PHASES, "another rank"])
+def test_verify_build_agrees_and_only_turns_the_verify_off(env, monkeypatch, failure):
+    """A new executor requests the verify, which only `warm_up` builds: its
+    phases run after the layers' build, each followed by the MIN agreement; a
+    failure here or on another rank keeps W16 on with the program it had
+    before the verify."""
+    kv, index_k = _caches()
+    executor = env.w16.W16Decode(_backbone(kv, index_k), _config(env), None)
+    assert executor.verify_requested and not executor.verify
+    group = SimpleNamespace(rank_in_group=5, world_size=16)
+    monkeypatch.setattr(env.w16, "_tp_group", lambda: group)
+    calls = []
+    for phase in PHASES:
+        monkeypatch.setattr(executor, phase, lambda *a, p=phase: calls.append(p))
+    executor.program = ["layers"]
+
+    for phase in VERIFY_PHASES:
+
+        def run(*args, phase=phase):
+            calls.append(phase)
+            if phase == "_bind_verify":
+                executor.program = ["layers", "verify"]
+                executor.verify_state = SimpleNamespace(synthetic=True)
+            if phase == failure:
+                raise RuntimeError(f"{phase} failed here")
+
+        monkeypatch.setattr(executor, phase, run)
+
+    def all_ranks(ok):
+        calls.append(f"agree {ok}")
+        return ok and not (failure == "another rank" and calls[-2] == "_bind_verify")
+
+    monkeypatch.setattr(executor, "_all_ranks", all_ranks)
+    monkeypatch.setattr(
+        executor,
+        "_min_over_ranks",
+        lambda *flags: calls.append(f"request {flags}") or flags,
+    )
+    executor.warm_up(SimpleNamespace())
+    assert executor.ready
+    layers = [x for p in PHASES for x in (p, "agree True")]
+    layers.append("request (True, False)")
+    if failure is None:
+        assert executor.verify and executor.program == ["layers", "verify"]
+        assert calls == layers + [x for p in VERIFY_PHASES for x in (p, "agree True")]
+        return
+    assert not executor.verify and executor.verify_state is None
+    assert executor.program == ["layers"]
+    stop = VERIFY_PHASES.index("_bind_verify" if failure == "another rank" else failure)
+    done = [x for p in VERIFY_PHASES[:stop] for x in (p, "agree True")]
+    ok = failure == "another rank"
+    assert calls == layers + done + [VERIFY_PHASES[stop], f"agree {ok}"]
+
+
+@pytest.mark.parametrize(
+    "here, others",
+    [(True, (True,) * 15), (True, (True,) * 14 + (False,)), (False, (True,) * 15)]
+    + [(False, (False,) * 15)],
+)
+def test_verify_request_is_agreed_across_ranks(env, monkeypatch, caplog, here, others):
+    """Each rank's model state decides on its own whether to withdraw the
+    verify: after the layers' build every rank, requesting it or not, joins
+    one all-reduce of the request; only a request on every rank enters the
+    verify's collective phases, and ranks that differ all keep W16 without it
+    (and say so)."""
+    kv, index_k = _caches()
+    executor = env.w16.W16Decode(_backbone(kv, index_k), _config(env), None)
+    executor.verify_requested = here
+    group = SimpleNamespace(rank_in_group=3, world_size=16)
+    monkeypatch.setattr(env.w16, "_tp_group", lambda: group)
+    for phase in PHASES:
+        monkeypatch.setattr(executor, phase, lambda *a: None)
+    monkeypatch.setattr(executor, "_all_ranks", lambda ok: ok)
+    reduced = []
+
+    def min_over_ranks(*flags):
+        # This rank's (asked, not asked) and every other rank's, MIN by word.
+        ranks = [flags] + [(o, not o) for o in others]
+        reduced.append(flags)
+        return tuple(all(r[i] for r in ranks) for i in range(len(flags)))
+
+    monkeypatch.setattr(executor, "_min_over_ranks", min_over_ranks)
+    built = []
+    monkeypatch.setattr(executor, "_build_verify", lambda c: built.append(c) or True)
+    with caplog.at_level(logging.WARNING):
+        executor.warm_up(SimpleNamespace())
+    assert executor.ready and reduced == [(here, not here)]
+    every = here and all(others)
+    assert executor.verify is every and bool(built) is every
+    assert executor.verify_requested is every
+    differs = [r for r in caplog.records if "differs across ranks" in str(r.msg)]
+    assert bool(differs) is (not every and (here or any(others))), differs
 
 
 def test_min_over_ranks_is_one_cpu_all_reduce(env, monkeypatch):
@@ -1720,3 +2120,588 @@ def test_min_over_ranks_is_one_cpu_all_reduce(env, monkeypatch):
         ([1, 1, 0], dist.ReduceOp.MIN, "cpu group"),
         ([1], dist.ReduceOp.MIN, "cpu group"),
     ]
+
+
+VERIFY_CHECKS = {
+    "two slots": (
+        lambda c: setattr(c.scheduler_config, "max_num_seqs", 2),
+        "--max-num-seqs 1",
+    ),
+    "vocabulary": (
+        lambda c: setattr(c.model_config, "vocab", 151936),
+        "vocabulary 151936",
+    ),
+    "rates": (
+        lambda c: setattr(
+            c.speculative_config, "synthetic_acceptance_rates", [1.0, 0.5]
+        ),
+        "synthetic acceptance rates",
+    ),
+    "fp8 head": (
+        lambda c: setattr(
+            c, "head", torch.empty(12504, 6144, dtype=torch.float8_e4m3fn)
+        ),
+        "BF16 vocabulary shard",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", [None, "real", *VERIFY_CHECKS])
+def test_verify_check(env, case):
+    """The verify's phase 0: one decode slot, the sampler's vocabulary, the
+    acceptance mode and vLLM's conditional synthetic rates, a BF16 head."""
+    kv, index_k = _caches()
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=1),
+        model_config=SimpleNamespace(vocab=200064),
+        speculative_config=SimpleNamespace(
+            rejection_sample_method="synthetic",
+            synthetic_acceptance_rates=[1.0, 0.88, 0.0],
+        ),
+        head=torch.empty(12504, 6144, dtype=torch.bfloat16),
+    )
+    config.model_config.get_vocab_size = lambda: config.model_config.vocab
+    if case == "real":
+        config.speculative_config.rejection_sample_method = "block"
+    elif case is not None:
+        VERIFY_CHECKS[case][0](config)
+    executor = env.w16.W16Decode(
+        _backbone(kv, index_k), _config(env), SimpleNamespace(weight=config.head)
+    )
+    if case in VERIFY_CHECKS:
+        with pytest.raises(RuntimeError, match=VERIFY_CHECKS[case][1]):
+            executor._check_verify(config)
+        return
+    executor._check_verify(config)
+    synthetic, rates = executor._verify_mode
+    if case == "real":
+        assert not synthetic and rates == [0.0, 0.0, 0.0]
+    else:
+        assert synthetic and rates == pytest.approx([1.0, 0.88, 0.0])
+
+
+def test_bind_verify_builds_the_verify_over_the_layers(env, monkeypatch):
+    """`_bind_verify`: the logs with slack past the longest position, greedy
+    sampling words until a request writes its own, the synthetic rates, the
+    rank's packed head shard, the sampler on the lo arena's `sampler` slice,
+    every kernel loaded at build, and the program re-assembled with the verify."""
+    w16 = env.w16
+    world = World(env, monkeypatch, rank=9)
+    executor = world.executor
+    loaded = []
+    monkeypatch.setattr(
+        env.launch,
+        "kernel",
+        lambda build, symbol, shared_memory_bytes=0: SimpleNamespace(
+            build=build, symbol=symbol, function=loaded.append((build, symbol))
+        ),
+    )
+    for cls in (env.step_verify.VerifyDrafts, env.step_verify.VerifyOutputs):
+        monkeypatch.setattr(
+            cls, "load", lambda self: loaded.append(self._kernel.symbol) or self
+        )
+    head = torch.zeros(12504, 6144, dtype=torch.bfloat16)
+    head[3, 0] = 1.0
+    executor.lm_head = SimpleNamespace(weight=head)
+    executor._device, executor._rope = "cpu", world.rope
+    executor._verify_mode = (True, [1.0, 0.88, 0.0])
+    executor._bind_verify()
+    verify = executor.verify_state
+    assert verify is not None and verify.synthetic
+    capacity = PAGES * 128 + w16.LOG_SLACK
+    assert verify.token_log.shape == verify.argmax_log.shape == (capacity,)
+    words = env.control_host.sampling_words(0.0, 1.0, 0, True)
+    assert verify.sampling.tolist() == words
+    assert verify.accept_rates.tolist() == pytest.approx([1.0, 0.88, 0.0])
+    assert verify.lm_head.w.shape == (12512, 6144) and verify.lm_head.w[3, 0] == 1.0
+    assert not verify.lm_head.w[12504:].any()
+    assert verify.sampler.peers == tuple(world.buffers.peers("lo", "sampler"))
+    assert verify.sampler.rank == 9
+    assert verify.commit.control is world.buffers.state["control"]
+    assert verify.commit.capacity == capacity
+    assert "w16_verify_drafts" in loaded and "w16_verify_outputs" in loaded
+    assert ("sampler/token_sampler", "kernel_mm3_token_sample") in loaded
+    assert ("control/cycle_control", "mm3_cycle_commit") in loaded
+    assert ("lm_head/lm_head", "mm3_lm_head_logits") in loaded
+    assert (
+        len(executor.program) == 313 and executor.program[0].kernel == w16.VERIFY_DRAFTS
+    )
+
+
+# ------------------------------------------------------- in-graph verify: vLLM side
+def _input_batch(**changes):
+    """One 4-token decode request with 3 drafts in slot 0 (MRV2's InputBatch,
+    as far as the verify reads it)."""
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_tokens=4,
+        num_tokens_after_padding=4,
+        num_draft_tokens=3,
+        has_prefill=False,
+        has_structured_output_reqs=False,
+        idx_mapping_np=np.array([0], dtype=np.int32),
+    )
+    for key, value in changes.items():
+        setattr(batch, key, value)
+    return batch
+
+
+def _target_groups(world):
+    """The target's attention groups (one group of every layer)."""
+    names = [layer.self_attn.layer_name for layer in world.backbone.layers]
+    return [[SimpleNamespace(layer_names=names)]]
+
+
+def _sampler(temperature=1.0, top_p=0.95, seed=-3):
+    states = SimpleNamespace(
+        temperature=SimpleNamespace(np=np.array([temperature], dtype=np.float32)),
+        top_p=SimpleNamespace(np=np.array([top_p], dtype=np.float32)),
+        seeds=SimpleNamespace(np=np.array([seed], dtype=np.int64)),
+    )
+    return SimpleNamespace(sampling_states=states)
+
+
+@pytest.fixture
+def served(env, monkeypatch):
+    """A rank whose W16 step was captured with the verify, its hooks, and
+    vLLM's RejectionSampler / SamplerOutput as recording stand-ins."""
+    world = World(env, monkeypatch, rank=4, verify=True)
+    world.run()
+    assert world.executor.verify_captured
+    stock = []
+
+    class RejectionSampler:
+        def __init__(self, sampler, spec_config, device):
+            self.sampler, self.spec_config, self.device = sampler, spec_config, device
+            self.enable_adaptive_verification = False
+
+        def __call__(self, logits, input_batch, draft_logits=None):
+            stock.append((logits, input_batch, draft_logits))
+            return "stock output"
+
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.v1.worker.gpu.spec_decode.rejection_sampler",
+        _module("rejection_sampler", RejectionSampler=RejectionSampler),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.v1.worker.gpu.sample.output",
+        _module("output", SamplerOutput=lambda **kw: SimpleNamespace(**kw)),
+    )
+    hooks = env.verify_hooks.W16VerifyHooks(world.executor, 200064)
+    sampler = _sampler()
+    config = SimpleNamespace(speculative_config=SimpleNamespace(method="dspark"))
+    _, rejection = hooks.custom_sampler(sampler, config, "cpu")
+    return SimpleNamespace(
+        world=world, hooks=hooks, rejection=rejection, stock=stock, sampler=sampler
+    )
+
+
+def test_verify_hooks_serve_a_w16_step_from_the_graph(env, served):
+    """A FULL replay of the verified W16 step: no LM head (a dummy nobody
+    reads), and the rejection sampler returns the graph's packed result (a
+    copy) as vLLM's SamplerOutput; the next step is decided afresh."""
+    hooks, world = served.hooks, served.world
+    hooks.add_request(0, SimpleNamespace(temperature=1.0, top_p=0.95))
+    hooks.begin_step(_input_batch(), CUDAGraphMode.FULL, _target_groups(world), False)
+    assert hooks.pending
+    hidden = torch.zeros(4, 6144, dtype=torch.bfloat16)
+    logits = hooks.logits(hidden)
+    assert logits.shape == (4, 200064) and logits.dtype == torch.bfloat16
+    packed = world.verify.packed
+    packed.view(torch.int64)[:4] = torch.tensor([11, 12, 99, -1])
+    packed[8], packed[12] = 3, 1
+    output = served.rejection("ignored logits", _input_batch())
+    assert served.stock == [] and not hooks.pending and hooks.served == 1
+    assert hooks.steps == 1 and not hooks.fallbacks
+    assert output.sampled_token_ids.tolist() == [[11, 12, 99, -1]]
+    assert output.sampled_token_ids.dtype == torch.int64
+    assert output.num_sampled.tolist() == [3] and output.num_rejected.tolist() == [1]
+    assert output.num_sampled.dtype == output.num_rejected.dtype == torch.int32
+    assert output.logprobs_tensors is None and output.num_nans is None
+    # A copy: the next replay may overwrite the graph's words while the output is
+    # still being copied to the host.
+    assert output.sampled_token_ids.data_ptr() != packed.data_ptr()
+    packed.zero_()
+    assert output.num_sampled.tolist() == [3]
+    # The next call without a served step is vLLM's own verification.
+    assert hooks.logits(hidden) is None
+    assert served.rejection("logits", "batch", "draft") == "stock output"
+    assert served.stock == [("logits", "batch", "draft")]
+
+
+STOCK_VERIFY_STEPS = {
+    "capture": dict(for_capture=True),
+    "PIECEWISE": dict(mode=CUDAGraphMode.PIECEWISE),
+    "eager": dict(mode=CUDAGraphMode.NONE),
+    "two requests": dict(batch=dict(num_reqs=2)),
+    "one token": dict(batch=dict(num_tokens=1, num_tokens_after_padding=4)),
+    "no drafts": dict(batch=dict(num_draft_tokens=0)),
+    "structured output": dict(batch=dict(has_structured_output_reqs=True)),
+    "a prompt's last token with placeholder drafts": dict(batch=dict(has_prefill=True)),
+    "another slot": dict(batch=dict(idx_mapping_np=np.array([1]))),
+    "top-k": dict(params=dict(top_k=40)),
+    "penalties": dict(params=dict(repetition_penalty=1.1)),
+    "logprobs": dict(params=dict(logprobs=5)),
+    "min tokens": dict(params=dict(min_tokens=8)),
+    "not captured": dict(captured=False),
+    "real verification at T > 0": dict(real=True),
+}
+
+
+@pytest.mark.parametrize("case", STOCK_VERIFY_STEPS)
+def test_verify_hooks_leave_other_steps_to_vllm(env, served, case):
+    """Captures, non-FULL forwards, other batch shapes, unsupported sampling,
+    a graph captured without the verify, and sampled requests under real
+    verification all keep vLLM's LM head and rejection sampler."""
+    spec = STOCK_VERIFY_STEPS[case]
+    hooks, world = served.hooks, served.world
+    params = SimpleNamespace(temperature=1.0, top_p=0.95, **spec.get("params", {}))
+    hooks.add_request(0, params)
+    if spec.get("captured") is False:
+        world.executor.verify_captured = False
+    if spec.get("real"):
+        hooks.synthetic = False
+    hooks.begin_step(
+        _input_batch(**spec.get("batch", {})),
+        spec.get("mode", CUDAGraphMode.FULL),
+        _target_groups(world),
+        spec.get("for_capture", False),
+    )
+    assert not hooks.pending
+    assert hooks.logits(torch.zeros(4, 6144)) is None
+    assert served.rejection("logits", "batch") == "stock output"
+    # A FULL replay is a W16 step left to vLLM for a reason; captures and other
+    # forwards are not W16 steps.
+    counted = case not in ("capture", "PIECEWISE", "eager")
+    assert hooks.steps == int(counted) and hooks.served == 0
+    assert sum(hooks.fallbacks.values()) == int(counted)
+
+
+def test_verify_hooks_ignore_the_drafters_attention_and_serve_greedy_real(env, served):
+    hooks, world = served.hooks, served.world
+    hooks.add_request(0, SimpleNamespace(temperature=0.0, top_p=1.0))
+    hooks.synthetic = False
+    served.sampler.sampling_states.temperature.np[0] = 0.0
+    hooks.begin_step(_input_batch(), CUDAGraphMode.FULL, _target_groups(world), False)
+    assert hooks.pending
+    drafter = [[SimpleNamespace(layer_names=["model.dspark.layers.0.attn"])]]
+    hooks.begin_step(_input_batch(), CUDAGraphMode.NONE, drafter, False)
+    assert hooks.pending
+
+
+def test_verify_hooks_write_a_new_requests_sampling_words(env, served, monkeypatch):
+    """After the sampler drew a new request's seed, its temperature, top-p and
+    seed become the verify's sampling words (once per new request), which the
+    executor copies into its own device words in stream order."""
+    hooks, world = served.hooks, served.world
+    words = env.control_host.sampling_words(1.0, 0.95, -3, True)
+    world.executor.write_sampling(words)
+    assert world.verify.sampling.tolist() == words
+    with pytest.raises(ValueError):
+        world.executor.write_sampling(words[:4])
+    written = []
+    monkeypatch.setattr(world.executor, "write_sampling", written.append)
+    hooks.apply_staged_writes()
+    assert written == []
+    hooks.add_request(0, SimpleNamespace(temperature=1.0, top_p=0.95))
+    hooks.apply_staged_writes()
+    hooks.apply_staged_writes()
+    assert written == [words]
+
+
+def _steps_lines(caplog):
+    return [r.getMessage() for r in caplog.records if "verify steps:" in r.getMessage()]
+
+
+def test_verify_hooks_count_and_report_the_served_share(env, served, caplog):
+    """Every FULL W16 step is served or left to vLLM for a reason; each rank
+    logs the cumulative `STEPS_LINE` at the first FULL W16 step at least
+    REPORT_S after the last line (the steps before it complete)."""
+    hooks, world = served.hooks, served.world
+    clock = [1000.0]
+    hooks._clock = lambda: clock[0]
+    groups = _target_groups(world)
+
+    def step(mode=CUDAGraphMode.FULL, for_capture=False):
+        hooks.begin_step(_input_batch(), mode, groups, for_capture)
+        if hooks.pending:
+            served.rejection("logits", _input_batch())
+
+    with caplog.at_level(logging.INFO):
+        hooks.add_request(0, SimpleNamespace(temperature=1.0, top_p=0.95))
+        step()  # 1: served; nothing to report before it
+        assert _steps_lines(caplog) == [] and (hooks.steps, hooks.served) == (1, 1)
+        step()  # 2: step 1's line first
+        first = (
+            "MiniMax-M3.1 W16 verify steps: served 1 of 1 FULL W16 steps "
+            "(100.00%); fallback: none."
+        )
+        assert _steps_lines(caplog) == [first]
+        hooks.add_request(0, SimpleNamespace(temperature=1.0, top_p=0.95, top_k=40))
+        for _ in range(3):  # 3-5: top-k, within REPORT_S of the last line
+            step()
+        step(CUDAGraphMode.PIECEWISE)  # a prefill: not a W16 step
+        step(for_capture=True)  # a capture: not a W16 step
+        assert len(_steps_lines(caplog)) == 1 and (hooks.steps, hooks.served) == (5, 2)
+        assert dict(hooks.fallbacks) == {"top-k": 3}
+        clock[0] += env.verify_hooks.REPORT_S
+        step()  # 6: steps 1-5
+        line = _steps_lines(caplog)[-1]
+        assert line == (
+            "MiniMax-M3.1 W16 verify steps: served 2 of 5 FULL W16 steps "
+            "(40.00%); fallback: 3 x top-k."
+        )
+        clock[0] += 1.0
+        step()
+        assert len(_steps_lines(caplog)) == 2
+        hooks.report()  # on demand: steps 1-7
+        assert _steps_lines(caplog)[-1].startswith(
+            "MiniMax-M3.1 W16 verify steps: served 2 of 7 FULL W16 steps (28.57%); "
+            "fallback: 5 x top-k"
+        )
+
+
+def test_verify_hooks_name_the_most_common_fallbacks(env, served):
+    hooks = served.hooks
+    hooks.fallbacks.update({"top-k": 7, "logprobs": 2, "slot 1": 1})
+    hooks.fallbacks.update({"min-p": 3, "structured output": 5, "penalties": 1})
+    assert hooks._fallback_text() == (
+        "7 x top-k, 5 x structured output, 3 x min-p, 2 x logprobs and 2 more reasons"
+    )
+
+
+def _flagging_sampler(*, may_mask=False, own_mask=False, budget=None):
+    """A vLLM sampler after its `add_request` of slot 0, as far as
+    `sampler_problem` reads it."""
+    sampler = _sampler()
+    sampler.may_mask_logits = np.array([may_mask])
+    sampler.sampling_states.masks_logits = lambda slot: own_mask
+    if budget is not None:
+        enabled, used = budget
+        sampler.thinking_budget_state = SimpleNamespace(
+            enabled=enabled, use_thinking_budget=np.array([used])
+        )
+    return sampler
+
+
+SAMPLER_FLAGS = {
+    "nothing flagged": (dict(), ""),
+    "the request's own top-p mask": (dict(may_mask=True, own_mask=True), ""),
+    "a logits processor": (dict(may_mask=True), "a logits processor"),
+    "a thinking budget": (
+        dict(may_mask=True, budget=(True, True)),
+        "a thinking budget",
+    ),
+    "no budget for this request": (dict(budget=(True, False)), ""),
+    "no thinking-budget support": (dict(budget=(False, True)), ""),
+}
+
+
+@pytest.mark.parametrize("case", SAMPLER_FLAGS)
+def test_sampler_problem(env, case):
+    """What vLLM's sampler flagged for the slot after its own `add_request`:
+    a thinking budget, or a logits processor that would edit the logits of a
+    request whose own top-k / top-p / min-p mask nothing."""
+    kwargs, want = SAMPLER_FLAGS[case]
+    assert env.verify_hooks.sampler_problem(_flagging_sampler(**kwargs), 0) == want
+
+
+def test_verify_hooks_read_the_samplers_own_flags(env, served, monkeypatch):
+    """A request whose fields pass `sampling_problem` but which vLLM's sampler
+    flagged (here a logits processor on a greedy request) keeps vLLM's
+    samplers; its sampling words are written all the same."""
+    hooks, world = served.hooks, served.world
+    served.sampler.may_mask_logits = np.array([True])
+    served.sampler.sampling_states.masks_logits = lambda slot: False
+    written = []
+    monkeypatch.setattr(world.executor, "write_sampling", written.append)
+    hooks.add_request(0, SimpleNamespace(temperature=0.0, top_p=1.0))
+    assert hooks.problems[0] == ""
+    hooks.apply_staged_writes()
+    assert hooks.problems[0] == "a logits processor" and len(written) == 1
+    hooks.begin_step(_input_batch(), CUDAGraphMode.FULL, _target_groups(world), False)
+    assert not hooks.pending and dict(hooks.fallbacks) == {"a logits processor": 1}
+
+
+class LogitBiasState:
+    """Stand-ins named as vLLM's built-in logits processors."""
+
+
+class PenaltiesState:
+    pass
+
+
+class BadWordsState:
+    pass
+
+
+class PluginProcessor:
+    pass
+
+
+BUILTIN = [LogitBiasState(), PenaltiesState(), BadWordsState()]
+REFUSALS = {
+    "vLLM's own processors": (dict(logits_processors=BUILTIN), ""),
+    "a plugin's processor": (
+        dict(logits_processors=[*BUILTIN, PluginProcessor()]),
+        "the logits processors PluginProcessor",
+    ),
+    "a sampling mask": (dict(return_sampling_mask=True), "a sampling mask"),
+    "NaN counting": (dict(compute_nans=True), "NaN counting"),
+}
+
+
+@pytest.mark.parametrize("case", REFUSALS)
+def test_sampler_refusal(env, case):
+    fields, want = REFUSALS[case]
+    sampler = SimpleNamespace(**fields)
+    refusal = env.verify_hooks.sampler_refusal(sampler)
+    assert refusal.startswith(want) and bool(refusal) == bool(want), refusal
+
+
+def test_verify_hooks_leave_every_step_to_a_sampler_they_cannot_read(
+    env, served, caplog
+):
+    """A deployment whose sampler has a processor the verify cannot read
+    keeps every W16 step on vLLM's samplers, says so, and counts them."""
+    hooks, world = served.hooks, served.world
+    sampler = _sampler()
+    sampler.logits_processors = [*BUILTIN, PluginProcessor()]
+    config = SimpleNamespace(speculative_config=SimpleNamespace(method="dspark"))
+    with caplog.at_level(logging.WARNING):
+        hooks.custom_sampler(sampler, config, "cpu")
+    assert hooks.refusal == "the logits processors PluginProcessor"
+    assert any("vLLM samples every W16 step" in str(r.msg) for r in caplog.records)
+    hooks.add_request(0, SimpleNamespace(temperature=0.0, top_p=1.0))
+    hooks.begin_step(_input_batch(), CUDAGraphMode.FULL, _target_groups(world), False)
+    assert not hooks.pending and hooks.steps == 1
+    assert dict(hooks.fallbacks) == {"the logits processors PluginProcessor": 1}
+
+
+def _verify_deployment(speculative_config=..., max_num_seqs=1, **model):
+    """A deployment, as far as `deployment_problem` and the model state read
+    it (synthetic acceptance unless `speculative_config` is given)."""
+    if speculative_config is ...:
+        speculative_config = SimpleNamespace(rejection_sample_method="synthetic")
+    return SimpleNamespace(
+        speculative_config=speculative_config,
+        model_config=SimpleNamespace(**model),
+        parallel_config=SimpleNamespace(),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
+    )
+
+
+VERIFY_DEPLOYMENTS = {
+    "the speed screen's": (dict(), ""),
+    "a sampling mask": (
+        dict(return_sampling_mask=True),
+        "a sampling mask in the output",
+    ),
+    "configured processors": (dict(logits_processors=["m:P"]), "custom logits"),
+    "masked token ids": (dict(masked_token_ids=[3]), "masked token ids"),
+}
+
+
+@pytest.mark.parametrize("case", VERIFY_DEPLOYMENTS)
+def test_deployment_problem(env, case):
+    fields, want = VERIFY_DEPLOYMENTS[case]
+    problem = env.verify_hooks.deployment_problem(_verify_deployment(**fields), "")
+    assert problem.startswith(want) and bool(problem) == bool(want), problem
+
+
+def test_model_state_hooks_are_stock_without_the_verify(env, monkeypatch):
+    """Without the verify (here the model state withdraws it: the stand-in LM
+    head's logits) the specialized model state's sampler, request, attention
+    and logits hooks are the default model state's."""
+    kv, index_k = _caches()
+    executor = env.w16.W16Decode(_backbone(kv, index_k), _config(env), None)
+    monkeypatch.setattr(executor, "warm_up", lambda c: None, raising=False)
+    model = SimpleNamespace(
+        build_specialized_decode=lambda: executor, lm_head=None, logits_processor=None
+    )
+    state = env.model_state.MiniMaxM3SpecializedDecodeModelState(
+        _verify_deployment(speculative_config=None), model, None, "cpu"
+    )
+    assert not executor.verify_requested and state._verify is None
+    assert state.custom_sampler("sampler") is None
+    state.add_request(0, SimpleNamespace(sampling_params=None))
+    state.apply_staged_writes()
+    metadata = state.prepare_attn(
+        "batch", "mode", "bt", "sm", "groups", "kv", for_capture=True
+    )
+    assert metadata == {"stock metadata": True}
+    assert state.compute_sample_logits("hidden") == "stock logits"
+    assert [c[0] for c in state.stock_calls] == [
+        "custom_sampler",
+        "add_request",
+        "apply_staged_writes",
+        "prepare_attn",
+        "compute_sample_logits",
+    ]
+    assert state.stock_calls[3][1:] == (
+        ("batch", "mode", "bt", "sm", "groups", "kv"),
+        {"for_capture": True},
+    )
+
+
+def test_model_state_withdraws_the_verify_for_unsupported_deployments(env, monkeypatch):
+    """A deployment the verify cannot serve keeps W16 without it: the request
+    is withdrawn before the collective build, on every rank alike."""
+    kv, index_k = _caches()
+    executor = env.w16.W16Decode(_backbone(kv, index_k), _config(env), None)
+    seen = []
+    monkeypatch.setattr(
+        executor,
+        "warm_up",
+        lambda c: seen.append(executor.verify_requested),
+        raising=False,
+    )
+    model = SimpleNamespace(
+        build_specialized_decode=lambda: executor, lm_head=None, logits_processor=None
+    )
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            rejection_sample_method="fly", num_speculative_tokens=0
+        ),
+        model_config=SimpleNamespace(),
+        parallel_config=SimpleNamespace(),
+        scheduler_config=SimpleNamespace(max_num_seqs=1),
+    )
+    monkeypatch.setattr(env.model_state, "peer_logits_unsupported", lambda h, p: "")
+    monkeypatch.setattr(
+        env.model_state,
+        "peer_logits",
+        lambda *a: SimpleNamespace(warm_up=lambda: None),
+    )
+    state = env.model_state.MiniMaxM3SpecializedDecodeModelState(
+        config, model, None, "cpu"
+    )
+    assert seen == [False] and state._verify is None
+
+
+SAMPLING = {
+    "temperature 1, top-p 0.95": (dict(temperature=1.0, top_p=0.95), ""),
+    "greedy": (dict(temperature=0.0, top_p=1.0, top_k=-1), ""),
+    "top-k of the vocabulary": (dict(top_k=200064), ""),
+    "top-k": (dict(top_k=40), "top-k"),
+    "min-p": (dict(min_p=0.1), "min-p"),
+    "presence": (dict(presence_penalty=0.5), "penalties"),
+    "logit bias": (dict(logit_bias={3: 1.0}), "logit bias"),
+    "bad words": (dict(bad_words=["x"]), "bad words"),
+    "min tokens": (dict(min_tokens=1), "min tokens"),
+    "prompt logprobs": (dict(prompt_logprobs=1), "logprobs"),
+    "json": (dict(structured_outputs=object()), "structured output"),
+    "thinking budget": (dict(thinking_token_budget=100), "a thinking budget"),
+    "NaN temperature": (dict(temperature=float("nan")), "temperature"),
+    "top-p 0": (dict(top_p=0.0), "top-p"),
+}
+
+
+@pytest.mark.parametrize("case", SAMPLING)
+def test_sampling_problem(env, case):
+    fields, want = SAMPLING[case]
+    params = SimpleNamespace(**{"temperature": 1.0, "top_p": 1.0, **fields})
+    problem = env.verify_hooks.sampling_problem(params, 200064)
+    assert problem.startswith(want) and bool(problem) == bool(want), problem

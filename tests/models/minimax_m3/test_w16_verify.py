@@ -22,6 +22,7 @@ and `cuobjdump`, no GPU.
 
 import ctypes
 import importlib
+import importlib.util
 import math
 import shutil
 import struct
@@ -365,3 +366,21 @@ def test_glue_source_matches_its_launchers():
     defines = "\n".join(verify.VERIFY_OUTPUTS.defines)
     assert f"#define MM3_NUM_SAMPLED_WORD {verify.NUM_SAMPLED_WORD}" in defines
     assert f"#define MM3_NUM_REJECTED_WORD {verify.NUM_REJECTED_WORD}" in defines
+
+
+def test_conditional_rates_are_vllms():
+    """`w16_decode.conditional_rates` is vLLM's
+    `unconditional_to_conditional_rates` (c_i = p_i / p_{i-1}, 0 after 0)."""
+    spec = importlib.util.spec_from_file_location(
+        "_w16_decode_rates_only",
+        KERNELS.parent / "runtime" / "w16_decode.py",
+    )
+    text = spec.loader.get_data(spec.origin).decode()
+    body = text[text.index("def conditional_rates") :]
+    body = body[: body.index("\n\n\n")]
+    scope: dict = {"Sequence": list}
+    exec(compile("from __future__ import annotations\n" + body, "rates", "exec"), scope)
+    rates = scope["conditional_rates"]
+    assert rates([1.0, 0.88, 0.0]) == pytest.approx([1.0, 0.88, 0.0])
+    assert rates([0.9, 0.45, 0.09]) == pytest.approx([0.9, 0.5, 0.2])
+    assert rates([0.5, 0.0, 0.0]) == [0.5, 0.0, 0.0]

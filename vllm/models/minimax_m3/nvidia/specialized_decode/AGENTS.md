@@ -65,6 +65,7 @@ off (fp8 KV + fp8 index cache), not the recipe's NVFP4 default.
 | `runtime/model_state.py` | `MiniMaxM3SpecializedDecodeModelState`: builds the executor after the weights are loaded and warms it up, before memory profiling |
 | `runtime/warmup.py` | Calls each stage implementation's `warm_up` for the step rows it supports |
 | `runtime/w16_decode.py` | `W16Decode`: the TP16 whole-step executor over `kernels/w16/` (`plan()`, its step's `run()`, its collective build) |
+| `runtime/w16_verify.py` | `W16VerifyHooks`: the model-state side of the W16 in-graph verify (which steps the graph's sampling serves; vLLM's samplers for the others) |
 | `kernels/w16/` | The W16 kernels as NVRTC sources (`nvrtc.py`), their launch preparation (`*/host.py`) and weight packers (`*/weights.py`); see its `README.md` |
 | `kernels/` | The kernels and their registry (stage -> implementation + arch/TP/rows envelope); `kernels/wide.py` holds the front and o_proj GEMVs above the fused kernels' rows; each kernel family is a host module plus its CuTe DSL kernel module (`front_kernel.py`, `page_topk_kernel.py`, `sparse_decode_kernel.py`, `post/`, `o_proj/`, `moe/`) |
 
@@ -250,7 +251,12 @@ stages and `KernelContext` are not used.
   not ported), the final norm in layer 59's all-reduce, the aux hidden
   states. Prefill and other steps run the stock layers, whose NVFP4 attention
   pads 4 query heads per KV head (`VLLM_MINIMAX_M3_MSA_PREFILL_PAD_HEADS=1`).
-- vLLM's LM head, samplers and DSpark drafter run after the step.
+- In-graph verify (`runtime/w16_verify.py`): the original LM head, token sampler
+  and cycle commit end the step and replace vLLM's LM head, top-p and
+  rejection samplers for each step whose request and sampling they
+  reproduce; other steps keep vLLM's. The model state withdraws the verify
+  from deployments it cannot serve (`deployment_problem`, e.g.
+  `--max-num-seqs` above 1). vLLM's DSpark drafter runs after the step.
 - Requirements (`unsupported()`; the others as at TP4): SM103; NVFP4 KV and
   index-K caches without indexer context parallelism; DSpark with exactly 3
   draft tokens; a FULL decode graph of one request (capture size 4);
@@ -262,7 +268,7 @@ stages and `KernelContext` are not used.
   CUDA toolkit's (see `kernels/w16/README.md`).
 - Build: collective and fail closed like `KernelContext.build` (MIN
   agreement after each phase: peer memory in a fixed order, NVRTC compiles,
-  weights, residency). The mailboxes rotate statically and
+  weights, residency, then the verify). The mailboxes rotate statically and
   the epoch advances once per replay: every rank must replay the same graphs
   equally often, and no W16 kernel may launch eagerly.
 - Validated on four GB300 trays against the stock TP16 decode: GSM8K (1,319)
