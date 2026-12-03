@@ -47,6 +47,7 @@ from ..stock import stock_stages
 
 if TYPE_CHECKING:
     from ...model import MiniMaxM3DecoderLayer, MiniMaxM3Model
+    from .w16_decode import W16Decode
 
 DecodeOutput: TypeAlias = torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]
 
@@ -179,8 +180,14 @@ class SpecializedDecode:
     @classmethod
     def for_target(
         cls, backbone: "MiniMaxM3Model", config: DecodeConfig, lm_head: nn.Module
-    ) -> "SpecializedDecode":
-        """The executor of the target model's backbone."""
+    ) -> "SpecializedDecode | W16Decode":
+        """The executor of the target model's backbone: at TP16
+        (`DecodeConfig.w16`) the W16 whole-step executor (`w16_decode.py`),
+        otherwise this stage chain."""
+        if config.w16:
+            from .w16_decode import W16Decode
+
+            return W16Decode.for_target(backbone, config, lm_head)
         return cls(backbone, config, lm_head)
 
     def plan(

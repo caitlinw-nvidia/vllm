@@ -150,6 +150,7 @@ if TYPE_CHECKING:
     from .ops.pdl_mxfp8_gemm import PdlQkvMxfp8Gemm
     from .sparse_attention_msa import MiniMaxM3SparseMSANvfp4Impl
     from .specialized_decode.runtime.decode import DecodeStep, SpecializedDecode
+    from .specialized_decode.runtime.w16_decode import W16Decode, W16Step
 
 logger = init_logger(__name__)
 
@@ -1902,7 +1903,7 @@ class MiniMaxM3Model(nn.Module, EagleModelMixin):
         positions: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None,
         inputs_embeds: torch.Tensor | None = None,
-        decode_step: "DecodeStep | None" = None,
+        decode_step: "DecodeStep | W16Step | None" = None,
     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         if get_pp_group().is_first_rank:
             if inputs_embeds is not None:
@@ -2072,7 +2073,7 @@ class MiniMaxM3SparseForCausalLM(
         self.specialized_decode_config = (
             None if backend == "low_batch" else specialized_decode_config(vllm_config)
         )
-        self.specialized_decode: SpecializedDecode | None = None
+        self.specialized_decode: SpecializedDecode | W16Decode | None = None
         if self.specialized_decode_config is not None:
             # Only then does the model pick its model state; otherwise the model runner
             # resolves it as it did before.
@@ -2112,7 +2113,7 @@ class MiniMaxM3SparseForCausalLM(
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
 
-    def build_specialized_decode(self) -> "SpecializedDecode":
+    def build_specialized_decode(self) -> "SpecializedDecode | W16Decode":
         from .specialized_decode.runtime.decode import SpecializedDecode
 
         assert self.specialized_decode_config is not None

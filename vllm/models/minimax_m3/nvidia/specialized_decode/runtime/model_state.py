@@ -6,7 +6,8 @@
 MiniMax-M3 runs on without the specialized decode) plus the decode executor,
 built and warmed up once the weights are loaded: the model runner creates the
 model state after loading the target and draft models, and before memory
-profiling and CUDA graph capture.
+profiling and CUDA graph capture. At TP16 the executor is the W16 one
+(`w16_decode.py`), whose warm-up is its collective build.
 
 The attention metadata builds still run eagerly before every step, as in the
 stock decode. Recording them into CUDA graphs (as DeepSeek-V4.1's
@@ -24,6 +25,7 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from .. import MAX_REQUESTS, MAX_SPECULATIVE_TOKENS
 from ..peer_logits import peer_logits, peer_logits_unsupported
+from .w16_decode import W16Decode
 from .warmup import warm_up
 
 logger = init_logger(__name__)
@@ -44,11 +46,15 @@ class MiniMaxM3SpecializedDecodeModelState(DefaultModelState):
             else model
         )
         self.decode = language_model.build_specialized_decode()
-        warm_up(self.decode, vllm_config)
-        self._peer_logits = None
         reason = peer_logits_unsupported(
             language_model.lm_head, language_model.logits_processor
         )
+        if isinstance(self.decode, W16Decode):
+            # TP16: peer memory, NVRTC compiles and the weight repack, collectively.
+            self.decode.warm_up(vllm_config)
+        else:
+            warm_up(self.decode, vllm_config)
+        self._peer_logits = None
         if reason:
             logger.info("Target logits stay gathered: %s.", reason)
         else:
